@@ -62,8 +62,11 @@ class CoreCreationsTest {
         }
         assertFalse("terminal.get" in core.calls)
         assertEquals("t1", CoreCreations(journal).resolve(backend, a))
-        assertEquals(listOf("t1" to "agent a"), core.sent)
-        assertTrue(CoreCreations(journal).pendingCreates("fixture").isEmpty())
+        assertTrue(core.sent.isEmpty())
+        val recovered = CoreCreations(journal).pendingCreates("fixture").single()
+        assertEquals("t1", recovered.inspectedAddress)
+        assertEquals("agent a", recovered.command)
+        assertEquals("t4", CoreCreations(journal).workspace(backend, "/a", "agent a"))
     }
 
     @Test fun connectedMachineOmittedFromListNeedsDirectDestinationResult() = runBlocking {
@@ -88,27 +91,63 @@ class CoreCreationsTest {
         assertThrows(CreationUncertain::class.java) { runBlocking { creates.resolve(backend, request) } }
         core.terminals[named] = record
         assertEquals("worker/t1", creates.resolve(backend, request))
-        assertEquals(listOf("worker/t1" to "worker agent"), core.sent)
+        assertTrue(core.sent.isEmpty())
         assertEquals(1, core.calls.count { it == "terminal.run" })
     }
 
-    @Test fun directNotFoundOrFinishedClearsOnlyTheCheckedRequest() = runBlocking {
-        for (missing in listOf(true, false)) {
-            val core = CaptureCore()
+    @Test fun negativeLookupBeforeRegistrationKeepsRequestAndRetriesWithOriginalAlias() = runBlocking {
+        for (ordering in listOf("original before check", "original during retry", "retry first")) {
+            val journal = File(files.root, "pending-$ordering")
+            val core = CaptureCore().apply { drop = "terminal.run"; delayRegistration = true }
             val backend = core.backend()
-            val creates = CoreCreations()
-            core.drop = "terminal.run"
-            val request = assertThrows(CreationUncertain::class.java) {
+            val creates = CoreCreations(journal)
+            val id = assertThrows(CreationUncertain::class.java) {
                 runBlocking { creates.workspace(backend, "/tmp", "agent") }
             }.requestId
-            if (missing) core.lookupError = "not_found" else core.terminals.replaceAll { _, record ->
-                JsonObject(record + ("state" to JsonPrimitive("finished")))
+            assertTrue(core.terminals.isEmpty())
+            assertThrows(CreationUncertain::class.java) { runBlocking { creates.resolve(backend, id) } }
+            val restarted = CoreCreations(journal)
+            assertTrue(restarted.pendingCreates("fixture").single().retryAvailable)
+            assertThrows(CreationUncertain::class.java) { runBlocking { restarted.workspace(backend, "/tmp", "agent") } }
+            val alias = id.replace("-", "")
+            when (ordering) {
+                "original before check" -> core.completeOriginal()
+                "original during retry" -> core.completeBeforeRetryRegisters = true
             }
-            val error = assertThrows(IOException::class.java) { runBlocking { creates.resolve(backend, request) } }
-            assertFalse(error is CreationUncertain)
-            assertTrue(creates.pendingCreates("fixture").isEmpty())
+            assertEquals("t1", restarted.retry(backend, id))
+            if (ordering == "retry first") core.completeOriginal()
+            assertEquals(setOf(alias), core.terminals.keys)
+            assertEquals(1, core.spawnCount)
             assertTrue(core.sent.isEmpty())
+            assertFalse(restarted.pendingCreates("fixture").single().retryAvailable)
         }
+    }
+
+    @Test fun inspectingChangedForegroundKeepsManualCommandAndDeliversNoInput() = runBlocking {
+        val core = CaptureCore().apply { drop = "terminal.run" }
+        val backend = core.backend()
+        val creates = CoreCreations()
+        val request = assertThrows(CreationUncertain::class.java) {
+            runBlocking { creates.workspace(backend, "/tmp", "agent") }
+        }.requestId
+        val alias = request.replace("-", "")
+        val launched = core.terminals.getValue(alias)
+        core.terminals[alias] = JsonObject(launched + ("pid" to JsonNull))
+        assertThrows(CreationUncertain::class.java) { runBlocking { creates.resolve(backend, request) } }
+        assertNull(creates.pendingCreates("fixture").single().inspectedAddress)
+        core.terminals[alias] = launched
+        core.terminals.replaceAll { _, record -> JsonObject(record + ("foreground" to buildJsonObject {
+            put("pid", 42); put("name", "ssh"); putJsonArray("argv") { add("ssh"); add("other-host") }
+        })) }
+        assertEquals("t1", creates.resolve(backend, request))
+        val saved = creates.pendingCreates("fixture").single()
+        assertEquals("t1", saved.inspectedAddress)
+        assertEquals("agent", saved.command)
+        assertFalse(saved.commandAttempted)
+        assertTrue(core.sent.isEmpty())
+        core.terminals.replaceAll { _, record -> JsonObject(record + ("state" to JsonPrimitive("finished"))) }
+        assertThrows(IOException::class.java) { runBlocking { creates.resolve(backend, request) } }
+        assertTrue(creates.pendingCreates("fixture").isEmpty())
     }
 
     @Test fun interruptedCommandIsNeverReplayedOnCheck() = runBlocking {
@@ -159,6 +198,17 @@ class CoreCreationsTest {
         var drop: String? = null
         var runUnavailable = false
         var lookupError: String? = null
+        var delayRegistration = false
+        var completeBeforeRetryRegisters = false
+        var spawnCount = 0
+        private var delayed: Pair<String, JsonObject>? = null
+
+        fun completeOriginal() {
+            val (alias, record) = requireNotNull(delayed)
+            if (terminals.putIfAbsent(alias, record) == null) spawnCount++
+            delayed = null
+        }
+
         var listed = emptyList<JsonObject>()
         val terminals = mutableMapOf<String, JsonObject>()
         val sent = mutableListOf<Pair<String, String>>()
@@ -184,7 +234,14 @@ class CoreCreationsTest {
                     val prefix = params.string("on")?.let { "$it/" }.orEmpty()
                     val address = prefix + "t" + (terminals.size + 1)
                     val record = JsonObject(body(2) + mapOf("labels" to labels, "address" to JsonPrimitive(address)))
-                    terminals[prefix + name] = record
+                    if (delayRegistration) {
+                        delayRegistration = false
+                        delayed = prefix + name to record
+                        return errorReply("unavailable")
+                    }
+                    if (completeBeforeRetryRegisters) completeOriginal()
+                    if (terminals.putIfAbsent(prefix + name, record) != null) return errorReply("name_taken")
+                    spawnCount++
                     if (runUnavailable) return errorReply("unavailable")
                     record
                 }
@@ -194,7 +251,7 @@ class CoreCreationsTest {
                 }
                 "terminal.get" -> {
                     lookupError?.let { return errorReply(it) }
-                    terminals.getValue(params.string("terminal")!!)
+                    terminals[params.string("terminal")!!] ?: return errorReply("not_found")
                 }
                 "terminal.send" -> {
                     sent += params.string("terminal")!! to params.string("text")!!

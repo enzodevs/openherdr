@@ -259,6 +259,12 @@ class ConnectionManager(
         return created(current, withContext(io) { coreCreations.resolve(core, requestId) }, null)
     }
 
+    suspend fun retryPendingCreate(backend: BackendId, requestId: String): String {
+        val current = connected(backend)
+        val core = current.backend as? CoreBackend ?: throw IOException("Pending creates belong to Desktop")
+        return created(current, withContext(io) { coreCreations.retry(core, requestId) }, null)
+    }
+
     suspend fun abandonPendingCreate(requestId: String) = withContext(io) { coreCreations.abandon(requestId) }
 
     private fun createClient(current: Active, expected: Long?): HerdrClient {

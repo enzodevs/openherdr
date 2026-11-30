@@ -26,6 +26,8 @@ data class PendingCreate(
     val commandAttempted: Boolean = false,
     // Older launches have a request label but no directly addressable alias.
     internal val terminalName: String? = null,
+    val retryAvailable: Boolean = false,
+    val inspectedAddress: String? = null,
 )
 
 private val desktopRandom = java.security.SecureRandom()
@@ -103,7 +105,7 @@ internal class CoreCreations(file: File? = null) {
         val start = command?.takeUnless { it.isBlank() }
         // An ordinary retry of identical input must never launch or submit a second time.
         pending.values.firstOrNull {
-            it.backend == backend.id && it.kind == kind && it.target.machine == machine &&
+            it.inspectedAddress == null && it.backend == backend.id && it.kind == kind && it.target.machine == machine &&
                 (space == null || it.target.space == space) && (tab == null || it.target.tab == tab) &&
                 it.folder == cwd && it.command == start
         }?.let { throw CreationUncertain(IOException("Matching create request is pending"), it.requestId) }
@@ -127,26 +129,63 @@ internal class CoreCreations(file: File? = null) {
     }
 
     suspend fun resolve(backend: CoreBackend, requestId: String): String = lock.withLock {
-        val op = pending[requestId] ?: throw IOException("Create request is no longer pending")
+        val op = request(backend, requestId)
+        val record = lookup(backend.client, op) ?: run {
+            if (op.inspectedAddress == null) save(requestId, op.copy(retryAvailable = true))
+            throw CreationUncertain(IOException("The launch has not registered yet"), requestId)
+        }
+        inspect(op, record)
+    }
+
+    /** Confirmed retry of the same launch. The destination reserves live aliases under its registry lock. */
+    suspend fun retry(backend: CoreBackend, requestId: String): String = lock.withLock {
+        val op = request(backend, requestId)
+        val name = requireNotNull(op.terminalName) { "This older request has no retry alias" }
+        require(op.retryAvailable && op.inspectedAddress == null) { "Check the original request before retrying" }
+        lookup(backend.client, op)?.let { return@withLock inspect(op, it) }
+        // A delayed original launch can register between the lookup and this run.
+        try {
+            backend.client.run(op.target.space, op.target.tab, op.target.machine, op.folder, requestId, name)
+        } catch (e: HerdrException) {
+            if (e.code != "name_taken") throw e
+        }
+        val record = lookup(backend.client, op) ?: throw CreationUncertain(IOException("Awaiting registration"), requestId)
+        inspect(op, record)
+    }
+
+    private fun request(backend: CoreBackend, id: String): PendingCreate {
+        val op = pending[id] ?: throw IOException("Create request is no longer pending")
         require(op.backend == backend.id) { "Create request belongs to another backend instance" }
-        val record = try {
-            val lookup = op.terminalName?.let { name -> op.target.machine?.let { "$it/$name" } ?: name }
-                ?: legacyAddress(backend.client, op)
-            backend.client.get(lookup).also {
-                require(it.matches(op)) { "Destination returned a different terminal" }
-                require(it.string("state") in setOf("live", "finished")) { "Unknown terminal state" }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (e is HerdrException && e.code == "not_found" && op.terminalName != null) null
-            else throw CreationUncertain(e, requestId)
+        return op
+    }
+
+    private suspend fun lookup(client: CoreClient, op: PendingCreate): JsonObject? = try {
+        val address = op.terminalName?.let { name -> op.target.machine?.let { "$it/$name" } ?: name }
+            ?: legacyAddress(client, op)
+        client.get(address).also {
+            require(it.matches(op)) { "Destination returned a different terminal" }
+            require(it.string("state") in setOf("live", "finished")) { "Unknown terminal state" }
         }
-        if (record == null || record.string("state") == "finished") {
-            save(requestId, null)
-            throw IOException("The requested shell is no longer live. Confirm a new create to start another.")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (e is HerdrException && e.code == "not_found" && op.terminalName != null) null
+        else throw CreationUncertain(e, op.requestId)
+    }
+
+    private fun inspect(op: PendingCreate, record: JsonObject): String {
+        if (record.string("state") == "finished") {
+            save(op.requestId, null)
+            throw IOException("The requested shell has finished.")
         }
-        finish(backend.client, op, requireNotNull(record.string("address")))
+        if ((record.string("pid")?.toLongOrNull() ?: 0) <= 0)
+            throw CreationUncertain(IOException("Core is still starting the shell"), op.requestId)
+        val address = requireNotNull(record.string("address"))
+        // Inspection never sends input. Keep an unattempted command available for manual copying.
+        val remaining = if (op.command != null && !op.commandAttempted)
+            op.copy(inspectedAddress = address, retryAvailable = false) else null
+        save(op.requestId, remaining)
+        return address
     }
 
     private fun JsonObject.matches(op: PendingCreate): Boolean {

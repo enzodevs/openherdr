@@ -313,6 +313,8 @@ class SshHerdrIntegrationTest {
         val pins = pinnedStore()
         val identity = newIdentity(true)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val phoneSends = java.util.concurrent.atomic.AtomicInteger()
+        val beforeRun = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>()
         val duringRun = java.util.concurrent.atomic.AtomicReference<((SocketStream) -> Unit)?>()
         lateinit var observer: CoreClient
         val manager = ConnectionManager(scope, { profile ->
@@ -329,7 +331,9 @@ class SshHerdrIntegrationTest {
                             override val output = object : java.io.FilterOutputStream(stream.output) {
                                 override fun write(bytes: ByteArray, off: Int, len: Int) {
                                     val rpc = Json.parseToJsonElement(bytes.decodeToString(off, off + len)).jsonObject
+                                    if (rpc.string("method") == "terminal.send") phoneSends.incrementAndGet()
                                     check(rpc.string("method") != "doc.set") { "Phone attempted a desktop document write" }
+                                    if (rpc.string("method") == "terminal.run") beforeRun.getAndSet(null)?.invoke()
                                     out.write(bytes, off, len)
                                     if (rpc.string("method") == "terminal.run") {
                                         out.flush()
@@ -390,8 +394,24 @@ class SshHerdrIntegrationTest {
             org.junit.Assert.assertThrows(java.io.IOException::class.java) {
                 runBlocking { manager.resolvePendingCreate(core.copy(instance = "stale"), lost.requestId) }
             }
+            val alias = requireNotNull(pending.terminalName)
+            observer.submit(alias, "cat")
+            withTimeout(10_000) {
+                while (observer.get(alias)["foreground"]?.jsonObject?.string("name") != "cat") delay(50)
+            }
             val first = manager.resolvePendingCreate(pending.backend, pending.requestId)
-            assertTrue(manager.pendingCreates(core.profile).isEmpty())
+            assertEquals(0, phoneSends.get())
+            val manual = manager.pendingCreates(core.profile).single()
+            assertEquals(BackendId.parse(first, "pane").second, manual.inspectedAddress)
+            assertEquals(pending.command, manual.command)
+            observer.keys(alias, listOf("ctrl+d")) // EOF at cat's empty input line returns to the original shell
+            val originalShellPid = requireNotNull(observer.get(alias).string("pid"))
+            withTimeout(10_000) {
+                while (observer.get(alias)["foreground"]?.jsonObject?.string("pid") != originalShellPid) delay(50)
+            }
+            // Simulate the user's manual entry after inspection, using the separate fixture client.
+            observer.submit(alias, requireNotNull(manual.command))
+            manager.abandonPendingCreate(pending.requestId)
             val raw = BackendId.parse(first, "pane").second
             val shell = observer.get(raw)
             val labels = shell.getValue("labels").jsonObject
@@ -443,6 +463,30 @@ class SshHerdrIntegrationTest {
                 assertEquals("Desktop racing rename", tabs.single { it.string("id") == tabId }.string("name"))
                 assertTrue("Desktop racing rename" in desktop("ls"))
             }
+            // Hold the original registration until the retry has already seen not_found.
+            // Both runs then contend for the same alias on the installed core.
+            val sendsBeforeRetry = phoneSends.get()
+            beforeRun.set { throw java.io.IOException("Fixture delayed registration") }
+            val delayed = org.junit.Assert.assertThrows(CreationUncertain::class.java) {
+                runBlocking { manager.createWorkspace(core, null, home.path, "saved example command") }
+            }
+            org.junit.Assert.assertThrows(CreationUncertain::class.java) {
+                runBlocking { manager.resolvePendingCreate(core, delayed.requestId) }
+            }
+            val originalRequest = manager.pendingCreates(core.profile).single()
+            assertTrue(originalRequest.retryAvailable)
+            beforeRun.set {
+                runBlocking {
+                    observer.run(originalRequest.target.space, originalRequest.target.tab, null,
+                        originalRequest.folder, originalRequest.requestId, requireNotNull(originalRequest.terminalName))
+                }
+            }
+            val retried = manager.retryPendingCreate(core, originalRequest.requestId)
+            val matches = observer.list(all = true).objects("terminals").filter {
+                it["labels"]?.jsonObject?.string("openherdr.create") == originalRequest.requestId
+            }
+            assertEquals(BackendId.parse(retried, "pane").second, matches.single().string("address"))
+            assertEquals(sendsBeforeRetry, phoneSends.get())
             assertEquals(snapshot.workspaces.filter { BackendId.parse(it.id, "space").first.kind == BackendKind.Tui },
                 manager.snapshot.value.workspaces.filter { BackendId.parse(it.id, "space").first.kind == BackendKind.Tui })
         } finally {
