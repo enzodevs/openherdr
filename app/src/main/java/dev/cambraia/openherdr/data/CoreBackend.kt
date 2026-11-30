@@ -76,8 +76,8 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
         val t = client.get(address)
         val turn = t.string("turn")?.toLongOrNull() ?: return
         val seen = (t["labels"] as? JsonObject)?.string("herdr.seen")?.toLongOrNull()
-        val viewed = minOf(turn, visibleTurn)
-        if (t["status"] is JsonObject && (seen == null || viewed > seen)) client.label(address, "herdr.seen", viewed.toString())
+        if (turn == visibleTurn && t["status"] is JsonObject && (seen == null || turn > seen))
+            client.label(address, "herdr.seen", turn.toString())
     }
 }
 
