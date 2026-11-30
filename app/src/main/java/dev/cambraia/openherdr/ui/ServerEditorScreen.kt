@@ -51,8 +51,9 @@ fun ServerEditorScreen(
     var port by rememberSaveable { mutableStateOf(existing?.port?.toString() ?: "22") }
     var user by rememberSaveable { mutableStateOf(existing?.user ?: "") }
     var session by rememberSaveable { mutableStateOf(existing?.herdrSession ?: "") }
+    var coreSocket by rememberSaveable { mutableStateOf(existing?.coreSocketPath.orEmpty()) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val problem = ServerProfile.validate(host, port, user, session)
+    val problem = ServerProfile.validate(host, port, user, session, coreSocket)
 
     Scaffold(
         topBar = {
@@ -88,6 +89,11 @@ fun ServerEditorScreen(
                 session, { session = it }, label = { Text("herdr session (optional)") },
                 supportingText = { Text("Leave empty for the default session") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             )
+            OutlinedTextField(
+                coreSocket, { coreSocket = it }, label = { Text("Core socket path (optional)") },
+                placeholder = { Text("/run/user/1000/herdr-core/work.sock") },
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+            )
             problem?.takeIf { host.isNotEmpty() || user.isNotEmpty() }?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
@@ -102,6 +108,7 @@ fun ServerEditorScreen(
                             port = port.toInt(),
                             user = user.trim(),
                             herdrSession = session.trim().ifEmpty { null },
+                            coreSocketPath = ServerProfile.optionalCorePath(coreSocket),
                         ),
                     )
                 },

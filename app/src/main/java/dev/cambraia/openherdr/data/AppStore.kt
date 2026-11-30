@@ -31,14 +31,18 @@ data class ServerProfile(
         private val USER = Regex("^[a-z_][a-z0-9_.-]*\\$?$", RegexOption.IGNORE_CASE)
         private val SESSION = Regex("^[A-Za-z0-9._-]*$")
 
+        fun optionalCorePath(value: String): String? = value.trim().ifEmpty { null }
+
         /** Returns a user-facing problem with the fields, or null when they are valid. */
-        fun validate(host: String, port: String, user: String, herdrSession: String): String? = when {
+        fun validate(host: String, port: String, user: String, herdrSession: String, coreSocketPath: String = ""): String? = when {
             host.isBlank() -> "Host is required"
             !HOST.matches(host.trim()) -> "Host has invalid characters"
             port.toIntOrNull() !in 1..65535 -> "Port must be 1–65535"
             user.isBlank() -> "User is required"
             !USER.matches(user.trim()) -> "User has invalid characters"
             !SESSION.matches(herdrSession.trim()) -> "Session may only use letters, digits, '.', '_' and '-'"
+            coreSocketPath.any(Char::isISOControl) || optionalCorePath(coreSocketPath)?.startsWith('/') == false ->
+                "Core socket path must be absolute and contain no control characters"
             else -> null
         }
     }

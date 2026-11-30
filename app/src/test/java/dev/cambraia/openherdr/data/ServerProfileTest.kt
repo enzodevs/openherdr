@@ -6,6 +6,23 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ServerProfileTest {
+    @get:org.junit.Rule val folder = org.junit.rules.TemporaryFolder()
+
+    @Test fun optionalCoreSocketValidatesAndSurvivesProfileSaveReload() {
+        fun valid(path: String) = ServerProfile.validate("h", "22", "user", "", path)
+        assertNotNull(valid("relative.sock"))
+        assertNotNull(valid("/socket\u0000other"))
+        assertNull(valid("  /run/custom socket  "))
+        assertNull(valid(""))
+        val profile = ServerProfile(name = "custom", host = "h", user = "user",
+            coreSocketPath = ServerProfile.optionalCorePath("  /run/custom socket  "))
+        AppStore(folder.root).upsert(profile)
+        val reopened = AppStore(folder.root)
+        assertEquals("/run/custom socket", reopened.state.value.profiles.single().coreSocketPath)
+        reopened.upsert(profile.copy(coreSocketPath = ServerProfile.optionalCorePath(" ")))
+        assertNull(AppStore(folder.root).state.value.profiles.single().coreSocketPath)
+    }
+
     @Test
     fun `valid profiles pass`() {
         assertNull(ServerProfile.validate("10.0.0.2", "22", "user", ""))
