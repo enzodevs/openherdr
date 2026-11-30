@@ -74,6 +74,10 @@ data class Snapshot(
     val home: String? = null,
     val loaded: Boolean = false,
     val revision: Long = 0,
+    val backends: Set<BackendId> = emptySet(),
+    val shellTargets: Map<String, ShellTarget> = emptyMap(),
+    val turns: Map<String, Long> = emptyMap(),
+    val warnings: List<String> = emptyList(),
 )
 
 /**
