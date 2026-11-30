@@ -14,6 +14,8 @@ class ServerProfileTest {
         assertNotNull(valid("/socket\u0000other"))
         assertNull(valid("  /run/custom socket  "))
         assertNull(valid(""))
+        assertEquals(ServerProfile.corePathProblem("relative.sock"), valid("relative.sock"))
+        assertNull(ServerProfile.corePathProblem("  "))
         val profile = ServerProfile(name = "custom", host = "h", user = "user",
             coreSocketPath = ServerProfile.optionalCorePath("  /run/custom socket  "))
         AppStore(folder.root).upsert(profile)

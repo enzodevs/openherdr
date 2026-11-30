@@ -33,6 +33,12 @@ data class ServerProfile(
 
         fun optionalCorePath(value: String): String? = value.trim().ifEmpty { null }
 
+        /** The core socket path's own problem, so the editor can show it on that field; null when valid or empty. */
+        fun corePathProblem(value: String): String? =
+            if (value.any(Char::isISOControl) || optionalCorePath(value)?.startsWith('/') == false)
+                "Core socket path must be absolute and contain no control characters"
+            else null
+
         /** Returns a user-facing problem with the fields, or null when they are valid. */
         fun validate(host: String, port: String, user: String, herdrSession: String, coreSocketPath: String = ""): String? = when {
             host.isBlank() -> "Host is required"
@@ -41,9 +47,7 @@ data class ServerProfile(
             user.isBlank() -> "User is required"
             !USER.matches(user.trim()) -> "User has invalid characters"
             !SESSION.matches(herdrSession.trim()) -> "Session may only use letters, digits, '.', '_' and '-'"
-            coreSocketPath.any(Char::isISOControl) || optionalCorePath(coreSocketPath)?.startsWith('/') == false ->
-                "Core socket path must be absolute and contain no control characters"
-            else -> null
+            else -> corePathProblem(coreSocketPath)
         }
     }
 }
