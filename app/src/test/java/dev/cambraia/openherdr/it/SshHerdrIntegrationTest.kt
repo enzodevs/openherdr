@@ -1,6 +1,11 @@
 package dev.cambraia.openherdr.it
 
+import dev.cambraia.openherdr.data.*
+import dev.cambraia.openherdr.protocol.CoreClient
 import dev.cambraia.openherdr.protocol.AgentStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import dev.cambraia.openherdr.protocol.HerdrClient
 import dev.cambraia.openherdr.ssh.EcdsaIdentity
 import dev.cambraia.openherdr.ssh.HostKeyPin
@@ -14,6 +19,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -45,7 +52,7 @@ class SshHerdrIntegrationTest {
         return identity
     }
 
-    private val target get() = SshTarget("127.0.0.1", port!!, System.getProperty("user.name"), herdrSession)
+    private val target get() = SshTarget("127.0.0.1", port!!, requireNotNull(System.getProperty("user.name")), herdrSession)
 
     private fun expectedHostFingerprint(): String {
         val out = ProcessBuilder("ssh-keygen", "-lf", File(stateDir, "host_ed25519.pub").path).start()
@@ -89,13 +96,14 @@ class SshHerdrIntegrationTest {
 
     @Test
     fun `hardware-style identity talks to herdr through streamlocal`() = runBlocking {
+        require(!herdrSession.isNullOrBlank() && herdrSession != "default") { "Integration requires a named scratch TUI session" }
         val store = pinnedStore()
         SshSession.connect(target, newIdentity(true), store).use { session ->
             val client = HerdrClient(session, Dispatchers.IO)
             assertEquals(22, client.ping())
 
             val fake = client.agents().firstOrNull { it.agent == "fake" }
-            assumeTrue("start scripts/fake-agent.sh in the herdr session", fake != null)
+            assertTrue("start scripts/fake-agent.sh in the named test session", fake != null)
             val pane = fake!!.paneId
             val marker = "it-${System.nanoTime()}"
 
@@ -111,4 +119,102 @@ class SshHerdrIntegrationTest {
             }
         }
     }
+    @Test
+    fun `socket absence and forwarding policy have distinct errors`() {
+        val dir = requireNotNull(stateDir)
+        require(!herdrSession.isNullOrBlank() && herdrSession != "default")
+        val store = pinnedStore()
+        SshSession.connect(target, newIdentity(true), store).use { session ->
+            val missing = session.coreOpeners(File(dir, "absent.sock").absolutePath).single()
+            org.junit.Assert.assertThrows(dev.cambraia.openherdr.ssh.SocketUnavailable::class.java) { missing.open().close() }
+        }
+        val restricted = newIdentity(false)
+        File(dir, "authorized_keys").appendText("no-port-forwarding " + restricted.authorizedKeyLine + "\n")
+        SshSession.connect(target, restricted, store).use { session ->
+            org.junit.Assert.assertThrows(dev.cambraia.openherdr.ssh.ForwardDenied::class.java) { session.open().close() }
+        }
+    }
+
+    @Test
+    fun `either backend can be absent without hiding the other`() = runBlocking {
+        val expectedCore = System.getenv("OPENHERDR_IT_CORE_ID")
+        assumeTrue("requires scripts/run-it.sh --isolated", expectedCore != null)
+        val profile = ServerProfile(name = "standalone", host = target.host, port = target.port, user = target.user,
+            herdrSession = herdrSession)
+        val pins = pinnedStore()
+        val identity = newIdentity(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val manager = ConnectionManager(scope, { p -> SshSession.connect(p.target, identity, pins) }, pins, { _, _ -> })
+        try {
+            manager.connect(profile.copy(herdrSession = "absent"))
+            val coreOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded } }
+            assertEquals(expectedCore, coreOnly.backends.single().instance)
+            assertTrue(coreOnly.warnings.isEmpty())
+            manager.connect(profile.copy(coreSocketPath = File(stateDir,"absent.sock").absolutePath))
+            val tuiOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded } }
+            assertEquals(BackendKind.Tui, tuiOnly.backends.single().kind)
+            assertTrue(tuiOnly.warnings.isEmpty())
+        } finally {
+            manager.disconnect()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `auto discovers both backends and routes shell actions over one pinned session`() = runBlocking {
+        val expectedCore = System.getenv("OPENHERDR_IT_CORE_ID")
+        assumeTrue("requires scripts/run-it.sh --isolated", expectedCore != null)
+        require(!herdrSession.isNullOrBlank() && herdrSession != "default")
+        val profile = ServerProfile(id = "fixture", name = "SSH test", host = target.host, port = target.port,
+            user = target.user, herdrSession = herdrSession)
+        val pins = pinnedStore()
+        val identity = newIdentity(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val links = java.util.concurrent.atomic.AtomicInteger()
+        lateinit var ssh: SshSession
+        val manager = ConnectionManager(scope, { p ->
+            links.incrementAndGet()
+            SshSession.connect(p.target, identity, pins).also { connection ->
+                require(connection.files.home == System.getenv("OPENHERDR_IT_SFTP_HOME"))
+                ssh = connection
+            }
+        }, pins, { _, _ -> }, pollMillis = 120_000)
+        try {
+            manager.connect(profile)
+            val snapshot = withTimeout(20_000) { manager.snapshot.first { it.backends.size == 2 } }
+            val core = snapshot.backends.single { it.kind == BackendKind.Core }
+            assertEquals(expectedCore, core.instance)
+            assertTrue(snapshot.agents.any { it.agent == "fake" })
+            val targetTab = snapshot.shellTargets.keys.single()
+            val pane = manager.createShell(targetTab)
+            val (instance, address) = BackendId.parse(pane, "pane")
+            assertEquals(core, instance)
+            val observer = CoreClient(ssh.coreOpeners(null).first())
+            assertEquals(expectedCore, observer.hello())
+            assertEquals("tb1", observer.get(address)["labels"]!!.jsonObject["herdr.tab"]!!.jsonPrimitive.content)
+            assertTrue(manager.snapshot.value.panes.any { it.id == pane })
+            manager.submit(pane, "printf 'sent-%s\\n' fixture")
+            withTimeout(8_000) { while ("sent-fixture" !in manager.read(pane).text) delay(50) }
+            manager.sendKeys(pane, listOf("e","c","h","o","space","k","e","y","s","enter"))
+            withTimeout(8_000) { while (manager.read(pane).text.lines().none { it.trim() == "keys" }) delay(50) }
+
+            // Mutate through a separate client on the same session. Only the core subscription
+            // can make the board observe this before the two-minute poll.
+            observer.label(address, "openherdr.session.kind", "pi")
+            observer.label(address, "openherdr.session.value", "/tmp/fixture.jsonl")
+            withTimeout(10_000) { manager.snapshot.first { s -> s.agents.any { it.paneId == pane && it.session?.value == "/tmp/fixture.jsonl" } } }
+            manager.submit(pane, """printf '\033]7501;state=working:app=fixture\007\033]7501;state=done:app=fixture\007'""")
+            withTimeout(10_000) { manager.snapshot.first { s -> s.agents.any { it.paneId == pane && it.status == AgentStatus.Done } } }
+            manager.markSeen(pane, manager.snapshot.value.turns.getValue(pane))
+            withTimeout(10_000) { manager.snapshot.first { s -> s.agents.any { it.paneId == pane && it.status == AgentStatus.Idle } } }
+            manager.closePane(pane)
+            withTimeout(10_000) { manager.snapshot.first { s -> s.panes.none { it.id == pane } } }
+            assertEquals("finished", observer.get(address)["state"]!!.jsonPrimitive.content)
+            assertEquals(1, links.get())
+        } finally {
+            manager.disconnect()
+            scope.cancel()
+        }
+    }
+
 }

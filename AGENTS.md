@@ -25,44 +25,53 @@ release, ~490 MB) is not bundled. Open the app once, then push `encoder.int8.onn
 tokens.txt` to `/sdcard/Android/data/dev.cambraia.openherdr/files/models/parakeet-tdt-0.6b-v3-int8/`. Directories
 created by `adb` are `drwxrws---` owned by `shell`, which the app cannot enter: `chmod 771` them afterwards.
 
-### Integration tests (real sshd + real herdr)
+### Integration tests (real sshd, TUI and herdr-core)
 
 ```sh
-scripts/it-sshd.sh /tmp/oh-it 22022 &                 # throwaway unprivileged sshd on 127.0.0.1
-herdr --session ohdev server &                         # isolated herdr session
-herdr --session ohdev workspace create --cwd /tmp --label demo --no-focus
-herdr --session ohdev pane run w1:p1 "$PWD/scripts/fake-agent.sh"
-scripts/run-it.sh /tmp/oh-it -q                        # must report 4 passed, 0 skipped
+JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 scripts/run-it.sh --isolated
 ```
 
-Always pass `--session ohdev` to each CLI call: the `HERDR_SESSION` environment variable is not honored and the command
-lands in the user's real session. Clean up afterwards: `herdr --session ohdev server stop && herdr session delete ohdev`, stop the sshd, `rm -rf /tmp/oh-it`.
+The harness creates a private SFTP home, host and client authorization files, a named TUI session and
+an isolated core with explicit `HC_SESSION`, `HC_SOCKET` and XDG directories. It seeds an empty desktop
+tab, tests discovery of both sockets on one pinned connection and removes its daemons and state on exit.
+Set `OPENHERDR_IT_PORT` to use a different loopback port. Always pass the scratch session explicitly to
+TUI CLI calls, including commands from the fake agent. Never send test input to either user's default server.
 
 ## Architecture
 
 - `protocol/` — pure Kotlin. `HerdrProtocol` (NDJSON codec, protocol 22), `HerdrClient` (one request per connection;
-  `events.subscribe` is the only long-lived connection), `Ansi` (SGR parser for `format: "ansi"` reads).
+  `events.subscribe` is the only long-lived connection). `CoreClient` speaks generation 1 plain JSON-RPC,
+  validates the core instance on each new connection and treats snapshots, events and missed notifications as invalidations. `Ansi` parses SGR for TUI color reads.
 - `ssh/` — JSch (`com.github.mwiede:jsch`). `SshSession` opens `direct-streamlocal@openssh.com` channels to the herdr
-  socket; the home directory comes from the SFTP subsystem, so no shell command ever runs. `PinnedHostKeys` is TOFU
+  sockets. SFTP home identifies the TUI path. Core discovery checks an optional profile override, the root
+  `socket` setting in core config, the home owner's runtime path and the state fallback. SSH open failures
+  distinguish forwarding policy from an unavailable socket. No remote shell commands run. `PinnedHostKeys` is TOFU
   pinning per `host` / `[host]:port`. `EcdsaIdentity` turns JCA DER signatures into SSH ECDSA blobs.
 - `data/` — `ConnectionManager` (connect, subscribe, refresh on events, reconnect with backoff), `AgentAlerts` (pure
   transition diff for notifications), `AppStore` (profiles + pins in one atomic JSON file), `DeviceKey` (Keystore P-256).
 - `data/Topology` — pure workspace → tab → pane tree from `workspace.list`, `tab.list`, `pane.list` and, for panes
   without an agent, `pane.process_info` (foreground command, null at the shell prompt). Plain terminals are first-class:
   they open in the same terminal view and accept commands (send_text + Enter, which is all `herdr pane run` does).
-  Creates use `focus: false` so the PC keeps its focus; closes always go through a confirmation that lists what ends.
+  `TerminalBackend` adapts TUI and core to that shared snapshot. Each backend refreshes, subscribes
+  and reconnects independently on one pinned SSH transport. IDs include profile, backend, instance and object type.
+  `CoreTopology` joins live terminal addresses to machine-local `herdr-app` layout documents, keeps unmatched
+  terminals under Unplaced, and derives attention from the program report, turn and shared `herdr.seen`.
+  Core can create a labeled shell in a desktop tab and kill a terminal. Layout management and ANSI are TUI capabilities.
+  TUI creates use `focus: false` so the PC keeps its focus; closes always go through a confirmation that lists what ends.
 - `transcript/` — chat view of agent sessions. herdr integrations report `agent_session` (Claude Code and Codex: an
   id; Pi: a path). `TranscriptLocator` finds the JSONL over SFTP (Claude: `~/.claude/projects/<cwd with
-  non-alphanumerics as '-'>/<id>.jsonl`; Codex: UUIDv7 id → `~/.codex/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`),
+  non-alphanumerics as '-'>/<id>.jsonl`; Codex: UUIDv7 id → `~/.codex/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`).
+  Core transcripts use explicit `openherdr.session.kind` and `openherdr.session.value` labels on terminals with
+  accessible session files. Unlabeled core terminals open in the terminal view.
   `TranscriptTail` follows it, `ChatLog` parses each format. Fixtures are real lines with text replaced.
 - `voice/` — `Dictation`: AudioRecord 16 kHz PCM16 appended to `filesDir/dictation/take.pcm` as it is recorded, so a
   take survives a killed process; pause/resume extend the same take, capped at 10 minutes. `finish` cuts it at pauses
   into ~30 s pieces (`AudioSegments.split`) for the sherpa-onnx `OfflineRecognizer` (`nemo_transducer`). A take that
   fails stays on disk as `Failed` (retry, save as WAV, discard); audio is deleted only after its text was delivered.
   The recognizer loads while the user speaks and is released on `TRIM_MEMORY_UI_HIDDEN`.
-- `data/Drafts` — one unsent prompt per `<profile id>/<pane id>` in SharedPreferences. Dictation appends to it; it is
+- `data/Drafts` — one unsent prompt per scoped pane ID in SharedPreferences. Dictation appends to it; it is
   cleared only after the server accepted the send. Attachments are uploaded over SFTP to `/tmp/openherdr-<user>/`
-  (0700, files 0600) and referenced in the draft by path.
+  (0700, files 0600) and referenced in the draft by path. Machine-qualified core terminals use `terminal.put` on their destination.
 - `ui/` — Compose screens. `HomeScreen` hosts three tabs (Workspaces, Servers, Settings) under a floating `GlassTabBar`
   (Kyant Backdrop: lens + blur on API 33+, blur on 31–32, solid below). `NavViewModel` is a tiny back stack over it.
   Leaving the Workspaces tab or the app does not disconnect; only the power button or the notification does.

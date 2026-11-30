@@ -18,6 +18,6 @@ KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
 AllowStreamLocalForwarding yes
-Subsystem sftp internal-sftp
+Subsystem sftp internal-sftp ${OPENHERDR_IT_SFTP_HOME:+-d "$OPENHERDR_IT_SFTP_HOME"}
 CONF
 exec /usr/sbin/sshd -D -e -f "$DIR/sshd_config"
