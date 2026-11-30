@@ -198,7 +198,7 @@ fun AgentsTab(
                             actions = if (!online || !kind.managesLayout) emptyList() else listOf(
                                 MenuAction("New tab") { dialog = TreeDialog.NewTab(ws) },
                                 MenuAction("Rename workspace") { dialog = TreeDialog.RenameWorkspace(ws) },
-                                MenuAction("Close workspace…", danger = true) { snapshot.groupClosePlan(ws.workspace.id, "space")?.let { dialog = TreeDialog.CloseWorkspace(ws, it) } },
+                                MenuAction("Close workspace…", danger = true) { snapshot.confirmDisplayedGroup(ws.workspace.id, "space", ws.panes)?.let { dialog = TreeDialog.CloseWorkspace(ws, it) } },
                             ),
                         )
                     }
@@ -216,7 +216,7 @@ fun AgentsTab(
                                     MenuAction("New pane to the right") { dialog = TreeDialog.NewPane(tab, "right") }.takeIf { tab.panes.isNotEmpty() },
                                     MenuAction("New pane below") { dialog = TreeDialog.NewPane(tab, "down") }.takeIf { tab.panes.isNotEmpty() },
                                     MenuAction("Rename tab") { dialog = TreeDialog.RenameTab(tab) },
-                                    MenuAction("Close tab…", danger = true) { snapshot.groupClosePlan(tab.tab.id, "tab")?.let { dialog = TreeDialog.CloseTab(tab, it) } },
+                                    MenuAction("Close tab…", danger = true) { snapshot.confirmDisplayedGroup(tab.tab.id, "tab", tab.panes)?.let { dialog = TreeDialog.CloseTab(tab, it) } },
                                 ),
                             )
                         }

@@ -87,6 +87,9 @@ data class Snapshot(
     val tuiConnection: Long = 0,
     val tuiRevision: Long = 0,
 ) {
+    fun confirmDisplayedGroup(key: String, type: String, shown: List<PaneNode>): GroupClosePlan? =
+        groupClosePlan(key, type)?.takeIf { plan -> plan.panes == shown.mapTo(mutableSetOf()) { it.id } }
+
     fun groupClosePlan(key: String, type: String): GroupClosePlan? {
         val (backend, _) = BackendId.parse(key, type)
         if (backend !in backends || backend.kind != BackendKind.Tui) return null

@@ -234,7 +234,9 @@ class ConnectionManagerTest {
         assertEquals(null, offline.groupClosePlan(tab, "tab"))
         val current = waitFor("late pane", { m.snapshot.value }) { it.panes.any { p -> p.id == key("pane", "w2:p2") } }
         assertThrows(java.io.IOException::class.java) { runBlocking { m.closeGroup(tab, "tab", old) } }
-        val plan = current.groupClosePlan(tab, "tab")!!
+        val displayed = Topology.build(current).flatMap { it.tabs }.single { it.tab.id == tab }.panes
+        assertEquals(null, current.confirmDisplayedGroup(tab, "tab", displayed.take(1)))
+        val plan = current.confirmDisplayedGroup(tab, "tab", displayed)!!
         assertEquals(setOf(key("pane", "w2:p1"), key("pane", "w2:p2")), plan.panes)
         // The PC changes membership before the next event reaches the phone.
         next.plain["w2:p3"] = "another command"
