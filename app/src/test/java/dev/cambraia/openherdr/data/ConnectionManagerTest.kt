@@ -174,7 +174,7 @@ class ConnectionManagerTest {
         original.afterCreate = {
             server = replacement
             m.connect(profile)
-            waitFor("replacement", { m.snapshot.value }) { it.tuiConnection > first.tuiConnection }
+            waitFor<Snapshot>("replacement", { m.snapshot.value }) { it.tuiConnection > first.tuiConnection }
         }
         assertThrows(java.io.IOException::class.java) {
             runBlocking { m.createWorkspace(first.backends.single(), null, null, "original command", first.tuiConnection) }
