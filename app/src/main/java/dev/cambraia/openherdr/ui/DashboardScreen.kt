@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import dev.cambraia.openherdr.data.TabNode
 import dev.cambraia.openherdr.data.Topology
 import dev.cambraia.openherdr.data.WorkspaceNode
+import dev.cambraia.openherdr.data.GroupClosePlan
 import dev.cambraia.openherdr.data.BackendId
 import dev.cambraia.openherdr.data.Connection
 import dev.cambraia.openherdr.data.ServerProfile
@@ -59,8 +60,7 @@ interface TreeActions {
     suspend fun createPane(targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?): String
     suspend fun renameWorkspace(workspaceId: String, label: String)
     suspend fun renameTab(tabId: String, label: String)
-    suspend fun closeWorkspace(workspaceId: String)
-    suspend fun closeTab(tabId: String)
+    suspend fun closeGroup(key: String, type: String, plan: GroupClosePlan)
 }
 
 private sealed interface TreeDialog {
@@ -70,8 +70,8 @@ private sealed interface TreeDialog {
     data class NewPane(val tab: TabNode, val direction: String) : TreeDialog
     data class RenameWorkspace(val ws: WorkspaceNode) : TreeDialog
     data class RenameTab(val tab: TabNode) : TreeDialog
-    data class CloseWorkspace(val ws: WorkspaceNode) : TreeDialog
-    data class CloseTab(val tab: TabNode) : TreeDialog
+    data class CloseWorkspace(val ws: WorkspaceNode, val plan: GroupClosePlan) : TreeDialog
+    data class CloseTab(val tab: TabNode, val plan: GroupClosePlan) : TreeDialog
 }
 
 /** Agents tab: the live board of the connected server, or a server picker when disconnected. */
@@ -95,7 +95,7 @@ fun AgentsTab(
 ) {
     val profile = connection.activeProfile
     val createWorkspace = snapshot.backends.any { it.kind.managesLayout }
-    var dialog by remember { mutableStateOf<TreeDialog?>(null) }
+    var dialog by remember(snapshot.tuiConnection, createWorkspace) { mutableStateOf<TreeDialog?>(null) }
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomInset),
@@ -185,18 +185,20 @@ fun AgentsTab(
                     }
                 }
                 tree.forEach { ws ->
-                    val kind = BackendId.parse(ws.workspace.id, "space").first.kind
+                    val backend = BackendId.parse(ws.workspace.id, "space").first
+                    val kind = backend.kind
+                    val online = backend in snapshot.backends
                     item(key = "ws-${ws.workspace.id}") {
                         WorkspaceHeader(
                             ws,
                             Modifier.animateItem(),
                             collapsed = ws.workspace.id in collapsed,
                             onToggle = { if (!collapsed.remove(ws.workspace.id)) collapsed.add(ws.workspace.id) },
-                            origin = kind.title.takeIf { snapshot.backends.size > 1 },
-                            actions = if (!kind.managesLayout) emptyList() else listOf(
+                            origin = if (!online) "${kind.title} · Offline" else kind.title.takeIf { snapshot.backends.size > 1 },
+                            actions = if (!online || !kind.managesLayout) emptyList() else listOf(
                                 MenuAction("New tab") { dialog = TreeDialog.NewTab(ws) },
                                 MenuAction("Rename workspace") { dialog = TreeDialog.RenameWorkspace(ws) },
-                                MenuAction("Close workspace…", danger = true) { dialog = TreeDialog.CloseWorkspace(ws) },
+                                MenuAction("Close workspace…", danger = true) { snapshot.groupClosePlan(ws.workspace.id, "space")?.let { dialog = TreeDialog.CloseWorkspace(ws, it) } },
                             ),
                         )
                     }
@@ -207,14 +209,14 @@ fun AgentsTab(
                                 Modifier.animateItem().underWorkspace(),
                                 collapsed = tab.tab.id in collapsed,
                                 onToggle = { if (!collapsed.remove(tab.tab.id)) collapsed.add(tab.tab.id) },
-                                actions = if (!kind.managesLayout) listOfNotNull(
+                                actions = if (!online) emptyList() else if (!kind.managesLayout) listOfNotNull(
                                     MenuAction("New shell") { dialog = TreeDialog.NewShell(tab) }.takeIf { tab.tab.id in snapshot.shellTargets },
                                 ) else listOfNotNull(
                                     // A split needs a pane to split; herdr never leaves a tab without one.
                                     MenuAction("New pane to the right") { dialog = TreeDialog.NewPane(tab, "right") }.takeIf { tab.panes.isNotEmpty() },
                                     MenuAction("New pane below") { dialog = TreeDialog.NewPane(tab, "down") }.takeIf { tab.panes.isNotEmpty() },
                                     MenuAction("Rename tab") { dialog = TreeDialog.RenameTab(tab) },
-                                    MenuAction("Close tab…", danger = true) { dialog = TreeDialog.CloseTab(tab) },
+                                    MenuAction("Close tab…", danger = true) { snapshot.groupClosePlan(tab.tab.id, "tab")?.let { dialog = TreeDialog.CloseTab(tab, it) } },
                                 ),
                             )
                         }
@@ -234,7 +236,9 @@ fun AgentsTab(
             onCreate = { label, cwd, command -> onOpenPane(actions.createWorkspace(label, cwd, command)) },
             onDismiss = { dialog = null },
         )
-        is TreeDialog.NewShell -> NewShellDialog(d.tab.title, { onOpenPane(actions.createShell(d.tab.tab.id)) }, { dialog = null })
+        is TreeDialog.NewShell -> if (d.tab.tab.id !in snapshot.shellTargets) {
+            androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
+        } else NewShellDialog(d.tab.title, { onOpenPane(actions.createShell(d.tab.tab.id)) }, { dialog = null })
         is TreeDialog.NewTab -> CreateDialog(
             "New tab in ${d.ws.title}", withCwd = false, home = snapshot.home,
             onCreate = { label, _, command -> onOpenPane(actions.createTab(d.ws.workspace.id, label, command)) },
@@ -256,13 +260,17 @@ fun AgentsTab(
             "Rename tab", d.tab.tab.label.takeIf { it != d.tab.tab.number.toString() }.orEmpty(),
             onRename = { actions.renameTab(d.tab.tab.id, it) }, onDismiss = { dialog = null },
         )
-        is TreeDialog.CloseWorkspace -> ConfirmCloseDialog(
+        is TreeDialog.CloseWorkspace -> if (d.plan != snapshot.groupClosePlan(d.ws.workspace.id, "space")) {
+            androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
+        } else ConfirmCloseDialog(
             "Close workspace ${d.ws.title}?", describePanes(d.ws.panes, snapshot.home), agentWarning(d.ws.panes),
-            onClose = { actions.closeWorkspace(d.ws.workspace.id) }, onDismiss = { dialog = null },
+            onClose = { actions.closeGroup(d.ws.workspace.id, "space", d.plan) }, onDismiss = { dialog = null },
         )
-        is TreeDialog.CloseTab -> ConfirmCloseDialog(
+        is TreeDialog.CloseTab -> if (d.plan != snapshot.groupClosePlan(d.tab.tab.id, "tab")) {
+            androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
+        } else ConfirmCloseDialog(
             "Close tab ${d.tab.title}?", describePanes(d.tab.panes, snapshot.home), agentWarning(d.tab.panes),
-            onClose = { actions.closeTab(d.tab.tab.id) }, onDismiss = { dialog = null },
+            onClose = { actions.closeGroup(d.tab.tab.id, "tab", d.plan) }, onDismiss = { dialog = null },
         )
     }
 

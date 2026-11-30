@@ -179,6 +179,7 @@ fun AgentScreen(
     revision: Long,
     files: () -> RemoteFiles?,
     backend: BackendKind,
+    tuiConnection: Long,
     turn: Long?,
     onSeen: suspend (Long) -> Unit,
     upload: suspend (String, ByteArray) -> String,
@@ -214,8 +215,8 @@ fun AgentScreen(
     var attaching by remember { mutableStateOf(false) }
     var keysOpen by rememberSaveable { mutableStateOf(false) }
     var confirmInterrupt by remember { mutableStateOf(false) }
-    var renaming by remember { mutableStateOf(false) }
-    var closing by remember { mutableStateOf<Map<String, String>?>(null) }
+    var renaming by remember(online, tuiConnection) { mutableStateOf(false) }
+    var closing by remember(online, tuiConnection) { mutableStateOf<Map<String, String>?>(null) }
     var seen by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -422,7 +423,7 @@ fun AgentScreen(
         Column(Modifier.fillMaxSize().imePadding()) {
             PaneHeader(
                 node, paneId, home, chatCapable, mode, onMode = { mode = it }, onBack = onBack,
-                actions = listOfNotNull(
+                actions = if (!online) emptyList() else listOfNotNull(
                     MenuAction("Rename pane") { renaming = true }.takeIf { backend.managesLayout },
                     MenuAction("Close pane…", danger = true) {
                         if (backend == BackendKind.Core) scope.launch {
@@ -557,7 +558,7 @@ private fun PaneHeader(
                 node?.cwd?.let { CwdLine(Topology.tilde(it, home)) }
             }
             node?.agent?.let { StatusPill(it.status) }
-            if (node != null) Overflow("Pane actions", actions)
+            if (node != null && actions.isNotEmpty()) Overflow("Pane actions", actions)
         }
         if (chatCapable) {
             Segmented(

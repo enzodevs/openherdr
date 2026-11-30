@@ -212,6 +212,7 @@ private fun ScreenContent(
                 revision = snapshot.revision,
                 files = { app.connections.files(screen.paneId) },
                 backend = backend.kind,
+                tuiConnection = snapshot.tuiConnection,
                 turn = snapshot.turns[screen.paneId],
                 onSeen = { app.connections.markSeen(screen.paneId, it) },
                 upload = { name, bytes -> app.connections.upload(screen.paneId, name, bytes) },
@@ -239,8 +240,8 @@ private class TreeActionsImpl(private val connections: ConnectionManager) : Tree
         connections.createPane(targetPaneId, direction, cwd, label, command)
     override suspend fun renameWorkspace(workspaceId: String, label: String) = connections.renameWorkspace(workspaceId, label)
     override suspend fun renameTab(tabId: String, label: String) = connections.renameTab(tabId, label)
-    override suspend fun closeWorkspace(workspaceId: String) = connections.closeWorkspace(workspaceId)
-    override suspend fun closeTab(tabId: String) = connections.closeTab(tabId)
+    override suspend fun closeGroup(key: String, type: String, plan: dev.cambraia.openherdr.data.GroupClosePlan) =
+        connections.closeGroup(key, type, plan)
 }
 
 private fun DeviceKey.Protection.label(): String = when (this) {

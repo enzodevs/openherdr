@@ -66,6 +66,8 @@ sealed interface Connection {
         }
 }
 
+data class GroupClosePlan(val connection: Long, val panes: Set<String>)
+
 data class Snapshot(
     val agents: List<Agent> = emptyList(),
     val workspaces: List<Workspace> = emptyList(),
@@ -82,7 +84,19 @@ data class Snapshot(
     val turns: Map<String, Long> = emptyMap(),
     val warnings: List<String> = emptyList(),
     val probed: Set<BackendKind> = emptySet(),
-)
+    val tuiConnection: Long = 0,
+) {
+    fun groupClosePlan(key: String, type: String): GroupClosePlan? {
+        val (backend, _) = BackendId.parse(key, type)
+        if (backend !in backends || backend.kind != BackendKind.Tui) return null
+        val members = when (type) {
+            "space" -> if (workspaces.any { it.id == key }) panes.filter { it.workspaceId == key } else return null
+            "tab" -> if (tabs.any { it.id == key }) panes.filter { it.tabId == key } else return null
+            else -> error("Expected a workspace or tab")
+        }
+        return GroupClosePlan(tuiConnection, members.mapTo(mutableSetOf()) { it.id })
+    }
+}
 
 /**
  * Owns the connection to one herdr server: connects, keeps a live event subscription,
@@ -110,6 +124,7 @@ class ConnectionManager(
         var snapshot: Snapshot = Snapshot()
     }
 
+    private var tuiConnection = 0L
     private var generation = 0L
     private var job: Job? = null
     private val active = mutableMapOf<BackendKind, Active>()
@@ -190,8 +205,19 @@ class ConnectionManager(
     suspend fun renameWorkspace(key: String, label: String) = tuiChange(key, "space") { renameWorkspace(it, label) }
     suspend fun renameTab(key: String, label: String) = tuiChange(key, "tab") { renameTab(it, label) }
     suspend fun renamePane(key: String, label: String?) = tuiChange(key, "pane") { renamePane(it, label) }
-    suspend fun closeWorkspace(key: String) = tuiChange(key, "space") { closeWorkspace(it) }
-    suspend fun closeTab(key: String) = tuiChange(key, "tab") { closeTab(it) }
+    suspend fun closeGroup(key: String, type: String, plan: GroupClosePlan) {
+        val (current, raw) = route(key, type)
+        val client = current.tui()
+        val members = client.panes().filter {
+            if (type == "space") it.workspaceId == raw else it.tabId == raw
+        }.mapTo(mutableSetOf()) { current.backend.id.key("pane", it.id) }
+        if (snapshot.value.groupClosePlan(key, type) != plan || members != plan.panes || route(key, type).first !== current) {
+            current.refresh.trySend(Unit)
+            throw IOException("The group changed. Review its panes and confirm again.")
+        }
+        if (type == "space") client.closeWorkspace(raw) else client.closeTab(raw)
+        current.refresh.trySend(Unit)
+    }
 
     suspend fun coreClosePlan(key: String): Map<String, String> {
         val (current, raw) = route(key, "pane")
@@ -312,6 +338,7 @@ class ConnectionManager(
         fun publish(kind: BackendKind, current: Active?, issue: String?) = synchronized(this@ConnectionManager) {
             if (generation != token) return@synchronized
             outcomes[kind] = issue
+            if (kind == BackendKind.Tui && current != null && current !== active[kind]) tuiConnection++
             if (current == null) active.remove(kind) else active[kind] = current
             if (current != null) listings[kind] = current.snapshot
             else if (kind != BackendKind.Tui) listings.remove(kind)
@@ -321,7 +348,7 @@ class ConnectionManager(
             val next = Snapshot(parts.flatMap { it.agents }, parts.flatMap { it.workspaces },
                 parts.flatMap { it.tabs }, parts.flatMap { it.panes }, parts.flatMap { it.commands.entries }.associate { it.toPair() },
                 home = link.files?.home, loaded = parts.isNotEmpty(), revision = previous.revision,
-                backends = active.values.map { it.backend.id }.toSet(), probed = outcomes.keys.toSet(),
+                tuiConnection = tuiConnection, backends = active.values.map { it.backend.id }.toSet(), probed = outcomes.keys.toSet(),
                 shellTargets = parts.flatMap { it.shellTargets.entries }.associate { it.toPair() },
                 turns = parts.flatMap { it.turns.entries }.associate { it.toPair() }, warnings = warnings)
             if (next != previous) _snapshot.value = next.copy(revision = previous.revision + 1)

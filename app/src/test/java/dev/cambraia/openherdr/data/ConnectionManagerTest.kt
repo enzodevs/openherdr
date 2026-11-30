@@ -221,6 +221,31 @@ class ConnectionManagerTest {
     }
 
     @Test
+    fun latePaneRequiresFreshGroupConfirmationAfterReconnect() {
+        val first = FakeHerdr()
+        val next = FakeHerdr().apply { plain["w2:p2"] = "late command" }
+        val calls = AtomicInteger()
+        val m = manager({ if (calls.getAndIncrement() == 0) first.link() else next.link() })
+        val tab = key("tab", "w2:t1")
+        m.connect(profile)
+        val old = waitFor("initial tab", { m.snapshot.value }) { it.loaded }.groupClosePlan(tab, "tab")!!
+        first.drop()
+        val offline = waitFor("cached tab", { m.snapshot.value }) { it.backends.isEmpty() }
+        assertEquals(null, offline.groupClosePlan(tab, "tab"))
+        val current = waitFor("late pane", { m.snapshot.value }) { it.panes.any { p -> p.id == key("pane", "w2:p2") } }
+        assertThrows(java.io.IOException::class.java) { runBlocking { m.closeGroup(tab, "tab", old) } }
+        val plan = current.groupClosePlan(tab, "tab")!!
+        assertEquals(setOf(key("pane", "w2:p1"), key("pane", "w2:p2")), plan.panes)
+        // The PC changes membership before the next event reaches the phone.
+        next.plain["w2:p3"] = "another command"
+        assertThrows(java.io.IOException::class.java) { runBlocking { m.closeGroup(tab, "tab", plan) } }
+        assertTrue("tab.close" !in next.methods)
+        val fresh = waitFor("reconfirmed list", { m.snapshot.value }) { it.groupClosePlan(tab, "tab")?.panes?.size == 3 }
+        runBlocking { m.closeGroup(tab, "tab", fresh.groupClosePlan(tab, "tab")!!) }
+        assertTrue("tab.close" in next.methods)
+    }
+
+    @Test
     fun healthyReconnectResetsTransportBackoff() {
         val links = CopyOnWriteArrayList<FakeHerdr>()
         val attempts = CopyOnWriteArrayList<Int>()
