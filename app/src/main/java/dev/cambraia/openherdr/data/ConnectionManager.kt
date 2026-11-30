@@ -81,6 +81,7 @@ data class Snapshot(
     val shellTargets: Map<String, ShellTarget> = emptyMap(),
     val turns: Map<String, Long> = emptyMap(),
     val warnings: List<String> = emptyList(),
+    val probed: Set<BackendKind> = emptySet(),
 )
 
 /**
@@ -238,13 +239,14 @@ class ConnectionManager(
 
     private suspend fun run(profile: ServerProfile, token: Long) {
         var attempt = 0
+        val listings = mutableMapOf<BackendKind, Snapshot>()
         while (true) {
             state(token, Connection.Connecting(profile, attempt))
             try {
                 var opened: HerdrLink? = null
                 try {
                     val link = withContext(io) { connector.connect(profile).also { opened = it } }
-                    session(profile, token, link)
+                    session(profile, token, link, listings) { attempt = 0 }
                 } finally {
                     withContext(NonCancellable + io) { opened?.close() }
                 }
@@ -263,7 +265,7 @@ class ConnectionManager(
                 synchronized(this) {
                     if (token == generation) {
                         active.clear()
-                        _snapshot.value = Snapshot()
+                        _snapshot.value = _snapshot.value.copy(backends = emptySet(), probed = emptySet())
                         state(token, Connection.Failed(profile, e.message ?: "Connection lost", true))
                     }
                 }
@@ -272,7 +274,7 @@ class ConnectionManager(
         }
     }
 
-    private suspend fun discover(kind: BackendKind, profile: ServerProfile, link: HerdrLink): TerminalBackend? {
+    private suspend fun discover(kind: BackendKind, profile: ServerProfile, link: HerdrLink, coreOpeners: () -> List<StreamOpener>): TerminalBackend? {
         if (kind == BackendKind.Tui) {
             val client = HerdrClient(link, io)
             return try {
@@ -281,7 +283,7 @@ class ConnectionManager(
             } catch (_: SocketUnavailable) { null }
         }
         var problem: Exception? = null
-        for (open in withContext(io) { link.coreOpeners(profile.coreSocketPath) }) {
+        for (open in withContext(io) { coreOpeners() }) {
             try {
                 val client = CoreClient(open, io)
                 return CoreBackend(BackendId(profile.id, kind, client.hello()), client)
@@ -297,21 +299,30 @@ class ConnectionManager(
         return null
     }
 
-    private suspend fun session(profile: ServerProfile, token: Long, link: HerdrLink): Unit = coroutineScope {
+    private suspend fun session(profile: ServerProfile, token: Long, link: HerdrLink, listings: MutableMap<BackendKind, Snapshot>,
+                                onHealthy: () -> Unit): Unit = coroutineScope {
+        val coreOpeners by lazy { link.coreOpeners(profile.coreSocketPath) }
         val outcomes = mutableMapOf<BackendKind, String?>()
         fun publish(kind: BackendKind, current: Active?, issue: String?) = synchronized(this@ConnectionManager) {
             if (generation != token) return@synchronized
             outcomes[kind] = issue
             if (current == null) active.remove(kind) else active[kind] = current
-            val parts = BackendKind.entries.mapNotNull { active[it]?.snapshot }
+            if (current != null) listings[kind] = current.snapshot
+            else if (kind != BackendKind.Tui) listings.remove(kind)
+            val parts = BackendKind.entries.mapNotNull { listings[it] }
             val warnings = outcomes.values.filterNotNull() + parts.flatMap { it.warnings }
-            _snapshot.value = Snapshot(parts.flatMap { it.agents }, parts.flatMap { it.workspaces },
+            val previous = _snapshot.value
+            val next = Snapshot(parts.flatMap { it.agents }, parts.flatMap { it.workspaces },
                 parts.flatMap { it.tabs }, parts.flatMap { it.panes }, parts.flatMap { it.commands.entries }.associate { it.toPair() },
-                home = link.files?.home, loaded = parts.isNotEmpty(), revision = _snapshot.value.revision + 1,
-                backends = parts.flatMap { it.backends }.toSet(),
+                home = link.files?.home, loaded = parts.isNotEmpty(), revision = previous.revision,
+                backends = active.values.map { it.backend.id }.toSet(), probed = outcomes.keys.toSet(),
                 shellTargets = parts.flatMap { it.shellTargets.entries }.associate { it.toPair() },
                 turns = parts.flatMap { it.turns.entries }.associate { it.toPair() }, warnings = warnings)
-            if (parts.isNotEmpty()) state(token, Connection.Connected(profile))
+            if (next != previous) _snapshot.value = next.copy(revision = previous.revision + 1)
+            if (active.isNotEmpty()) {
+                onHealthy()
+                state(token, Connection.Connected(profile))
+            }
             else if (outcomes.size == BackendKind.entries.size)
                 state(token, Connection.Failed(profile, warnings.joinToString(" · ").ifBlank { "No running herdr sockets found" }, true))
         }
@@ -319,10 +330,10 @@ class ConnectionManager(
             var attempt = 0
             while (true) {
                 try {
-                    val backend = discover(kind, profile, link)
+                    val backend = discover(kind, profile, link) { coreOpeners }
                     if (backend == null) {
                         publish(kind, null, null)
-                        delay(pollMillis)
+                        delay(absenceBackoff(++attempt))
                         continue
                     }
                     val current = Active(backend, link)
@@ -380,6 +391,8 @@ class ConnectionManager(
             if (backend is TuiBackend) subscription.value = snapshot.agents.mapTo(sortedSetOf()) { it.paneId }
         }
     }
+
+    internal fun absenceBackoff(attempt: Int): Long = (pollMillis shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(600_000)
 
     private fun backoff(attempt: Int): Long = (1_000L shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(30_000)
 }

@@ -209,12 +209,14 @@ fun AgentScreen(
     val voice by dictation.state.collectAsStateWithLifecycle()
 
     suspend fun reload() {
+        if (!online) return
         runCatching { read(paneId) }
             .onSuccess { output = it.text.trimEnd() }
             .onFailure { snackbar.showSnackbar(it.message ?: "Could not read output") }
     }
 
     fun act(block: suspend () -> Unit) {
+        if (!online) return
         haptics.performHapticFeedback(HapticFeedbackType.Confirm)
         scope.launch {
             runCatching { block() }.onFailure { snackbar.showSnackbar(it.message ?: "Could not send") }
@@ -226,7 +228,7 @@ fun AgentScreen(
     // A choice answered from a card: never sent twice, and only when the screen shows that question.
     var answered by remember { mutableStateOf<Set<String>>(emptySet()) }
     fun answer(question: ChatItem.Question, index: Int) {
-        if (question.key in answered) return
+        if (!online || question.key in answered) return
         answered = answered + question.key
         haptics.performHapticFeedback(HapticFeedbackType.Confirm)
         scope.launch {
@@ -253,7 +255,7 @@ fun AgentScreen(
     // The draft is cleared only once the server took it, so a dead link never eats a prompt.
     fun send() {
         val text = draft.trim()
-        if (text.isEmpty() || sending) return
+        if (!online || text.isEmpty() || sending) return
         sending = true
         haptics.performHapticFeedback(HapticFeedbackType.Confirm)
         scope.launch {
@@ -336,8 +338,8 @@ fun AgentScreen(
     }
 
     // Terminal output: polled while the terminal is shown, or while a prompt waits for an answer.
-    LaunchedEffect(paneId, showChat, blocked) {
-        if (showChat && !blocked) return@LaunchedEffect
+    LaunchedEffect(paneId, showChat, blocked, online) {
+        if (!online || showChat && !blocked) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 reload()

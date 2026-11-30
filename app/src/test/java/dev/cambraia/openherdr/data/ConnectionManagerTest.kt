@@ -16,6 +16,9 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import dev.cambraia.openherdr.protocol.StreamOpener
+import dev.cambraia.openherdr.ssh.SocketUnavailable
+import org.junit.Assert.assertThrows
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -195,6 +198,67 @@ class ConnectionManagerTest {
         herdr.drop()
         waitFor("reconnected", { links.get() }) { it >= 2 }
         waitFor("connected again", { m.connection.value }) { it is Connection.Connected }
+    }
+
+    @Test
+    fun openTuiPaneSurvivesRecoveryUntilListedClosed() {
+        val first = FakeHerdr()
+        val next = FakeHerdr()
+        val count = AtomicInteger()
+        val m = manager({ if (count.incrementAndGet() == 1) first.link() else next.link() })
+        val pane = key("pane", "w2:p1")
+        m.connect(profile)
+        waitFor("pane open", { m.snapshot.value }) { it.panes.any { p -> p.id == pane } }
+        first.drop()
+        val offline = waitFor("pane offline", { m.snapshot.value }) { it.backends.isEmpty() }
+        assertTrue(offline.panes.any { it.id == pane })
+        assertThrows(java.io.IOException::class.java) { runBlocking { m.submit(pane, "hello") } }
+        waitFor("same pane online", { m.snapshot.value }) { it.backends.isNotEmpty() && it.panes.any { p -> p.id == pane } }
+        waitFor("subscribed", { next.methods.toList() }) { "events.subscribe" in it }
+        next.plain.clear()
+        next.push("w1:p1", "working")
+        waitFor("confirmed removal", { m.snapshot.value }) { it.backends.isNotEmpty() && it.panes.none { p -> p.id == pane } }
+    }
+
+    @Test
+    fun healthyReconnectResetsTransportBackoff() {
+        val links = CopyOnWriteArrayList<FakeHerdr>()
+        val attempts = CopyOnWriteArrayList<Int>()
+        lateinit var m: ConnectionManager
+        m = manager({
+            attempts += (m.connection.value as Connection.Connecting).attempt
+            FakeHerdr().also { links += it }.link()
+        })
+        m.connect(profile)
+        repeat(2) { index ->
+            waitFor("healthy link", { m.connection.value }) { it is Connection.Connected && links.size == index + 1 }
+            links[index].drop()
+            waitFor<Int>("new transport", { links.size }) { it == index + 2 }
+        }
+        assertEquals(listOf(0, 1, 1), attempts)
+    }
+
+    @Test
+    fun absentCoreReusesDiscoveryAndLeavesRevisionStable() {
+        val tui = FakeHerdr().link()
+        val metadata = AtomicInteger()
+        val probes = AtomicInteger()
+        val link = object : HerdrLink by tui {
+            override fun coreOpeners(explicit: String?): List<StreamOpener> {
+                metadata.incrementAndGet()
+                return listOf(StreamOpener {
+                    probes.incrementAndGet()
+                    throw SocketUnavailable("/absent", java.io.IOException())
+                })
+            }
+        }
+        val m = ConnectionManager(scope, { link }, MemoryPinStore(), { _, _ -> }, pollMillis = 60)
+        m.connect(profile)
+        val snapshot = waitFor("both outcomes", { m.snapshot.value }) { it.loaded && it.probed.size == 2 }
+        waitFor("three probes", { probes.get() }) { it >= 3 }
+        assertEquals(1, metadata.get())
+        assertEquals(snapshot.revision, m.snapshot.value.revision)
+        assertEquals(listOf(60L, 120L, 240L), (1..3).map(m::absenceBackoff))
     }
 
     @Test

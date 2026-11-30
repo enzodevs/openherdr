@@ -215,7 +215,7 @@ private fun ScreenContent(
                 dictation = app.dictation,
                 drafts = app.drafts,
                 draftKey = screen.paneId,
-                online = connection is Connection.Connected,
+                online = connection is Connection.Connected && backend in snapshot.backends,
                 read = { app.connections.read(it) },
                 submit = { pane, text -> app.connections.submit(pane, text) },
                 sendKeys = { pane, keys -> app.connections.sendKeys(pane, keys) },
