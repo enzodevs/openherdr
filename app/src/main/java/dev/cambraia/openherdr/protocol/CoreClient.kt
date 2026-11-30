@@ -1,0 +1,175 @@
+package dev.cambraia.openherdr.protocol
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.*
+import java.io.EOFException
+import java.io.IOException
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
+
+internal fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
+internal fun JsonObject.objects(key: String) = (get(key) as? JsonArray).orEmpty().map { it.jsonObject }
+
+object CoreProtocol {
+    fun request(id: Long, method: String, params: JsonObject): String = buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put("method", method)
+        put("params", params)
+    }.toString() + "\n"
+
+    fun result(line: String?, id: Long): JsonObject {
+        val message = message(line)
+        if (message["id"] != JsonPrimitive(id)) throw IOException("Mismatched core response ID")
+        (message["error"] as? JsonObject)?.let {
+            val kind = (it["data"] as? JsonObject)?.string("kind") ?: "rpc_error"
+            throw HerdrException(kind, it.string("message") ?: "Core RPC failed")
+        }
+        return message["result"] as? JsonObject ?: throw IOException("Missing core result")
+    }
+
+    private fun message(line: String?): JsonObject {
+        val obj = Json.parseToJsonElement(line ?: throw EOFException("Core closed the connection")).jsonObject
+        if (obj.string("jsonrpc") != "2.0") throw IOException("Expected core JSON-RPC 2.0")
+        return obj
+    }
+
+    /** Heartbeats carry no changes. Unknown event kinds can safely invalidate the listing. */
+    fun invalidates(line: String): Boolean {
+        val obj = message(line)
+        return when (obj.string("method")) {
+            "missed" -> true
+            "event" -> {
+                val p = obj.getValue("params").jsonObject
+                p.string("type") != "doc" || (p["data"] as? JsonObject)?.string("name") == "herdr-app"
+            }
+            else -> false
+        }
+    }
+}
+
+class CoreClient(private val opener: StreamOpener, private val io: CoroutineDispatcher = Dispatchers.IO) {
+    private val ids = AtomicLong()
+    @Volatile private var instance: String? = null
+    private val generation = buildJsonObject { put("generation", 1) }
+
+    private fun exchange(stream: SocketStream, reader: java.io.BufferedReader, method: String, params: JsonObject): JsonObject {
+        val id = ids.incrementAndGet()
+        stream.output.write(CoreProtocol.request(id, method, params).toByteArray())
+        stream.output.flush()
+        return CoreProtocol.result(reader.readLine(), id)
+    }
+
+    private fun identify(stream: SocketStream, reader: java.io.BufferedReader): String {
+        val result = exchange(stream, reader, "hello", generation)
+        require(result["generation"] == JsonPrimitive(1)) { "Unsupported core generation" }
+        return result.getValue("core").jsonObject.string("id")?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Missing core identity")
+    }
+
+    suspend fun hello(): String {
+        val discovered = withTimeoutOrNull(15_000) {
+            runInterruptible(io) { opener.open().use { stream -> identify(stream, stream.input.bufferedReader()) } }
+        } ?: throw IOException("Timed out waiting for core hello")
+        instance = discovered
+        return discovered
+    }
+
+    // Replacing the socket can reuse t1 for a different program. Verify the instance on
+    // the very connection carrying the operation before delivering any input or kill.
+    private fun checkInstance(stream: SocketStream, reader: java.io.BufferedReader) {
+        val expected = checkNotNull(instance) { "Discover core before opening a terminal" }
+        if (identify(stream, reader) != expected) throw IOException("Core instance changed")
+    }
+
+    private suspend fun call(method: String, params: JsonObject = buildJsonObject {}): JsonObject = runInterruptible(io) {
+        opener.open().use { stream ->
+            val reader = stream.input.bufferedReader()
+            checkInstance(stream, reader)
+            exchange(stream, reader, method, params)
+        }
+    }
+
+    suspend fun list() = call("terminal.list")
+    private fun terminal(address: String, fields: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
+        put("terminal", address)
+        fields()
+    }
+    suspend fun get(address: String) = call("terminal.get", terminal(address))
+    suspend fun layout(machine: String?) = call("doc.get", buildJsonObject {
+        put("name", "herdr-app")
+        machine?.let { put("on", it) }
+    }).getValue("value") as? JsonObject
+
+    suspend fun read(address: String, lines: Int): PaneRead {
+        val r = call("terminal.read", terminal(address) { put("lines", lines.coerceAtLeast(0)) })
+        return PaneRead(address, r.getValue("text").jsonPrimitive.content, truncated = r["complete"] == JsonPrimitive(false))
+    }
+
+    suspend fun submit(address: String, text: String) {
+        if (text.isEmpty()) keys(address, listOf("enter"))
+        else call("terminal.send", terminal(address) { put("text", text) })
+    }
+
+    suspend fun keys(address: String, keys: List<String>) {
+        call("terminal.keys", terminal(address) { put("keys", JsonArray(keys.map(::JsonPrimitive))) })
+    }
+
+    suspend fun run(space: String, tab: String, machine: String?, cwd: String?): String {
+        val r = call("terminal.run", buildJsonObject {
+            cwd?.takeIf { it.isNotBlank() }?.let { put("cwd", it) }
+            machine?.let { put("on", it) }
+            put("keep", true)
+            putJsonObject("labels") {
+                put("herdr.space", space)
+                put("herdr.tab", tab)
+                put("herdr.seen", "0")
+            }
+        })
+        return r.getValue("address").jsonPrimitive.content
+    }
+
+    suspend fun kill(address: String) { call("terminal.kill", terminal(address)) }
+
+    suspend fun label(address: String, key: String, value: String) {
+        call("terminal.label", terminal(address) { putJsonObject("labels") { put(key, value) } })
+    }
+
+    suspend fun put(address: String, name: String, bytes: ByteArray): String {
+        require(bytes.size <= 8 * 1024 * 1024) { "Core attachments are limited to 8 MiB" }
+        return call("terminal.put", terminal(address) {
+            put("name", name)
+            put("data", Base64.getEncoder().encodeToString(bytes))
+        }).getValue("path").jsonPrimitive.content
+    }
+
+    fun events(): Flow<Unit> = callbackFlow {
+        val stream = opener.open()
+        launch(io) {
+            runCatching {
+                val reader = stream.input.bufferedReader()
+                withTimeoutOrNull(15_000) {
+                    runInterruptible {
+                        checkInstance(stream, reader)
+                        exchange(stream, reader, "events.subscribe", buildJsonObject {})
+                    }
+                } ?: throw IOException("Timed out subscribing to core events")
+                send(Unit) // reconcile after subscription establishment, including after EOF
+                while (true) {
+                    // The server sends a heartbeat every 15 s even when nothing changes.
+                    val line = withTimeoutOrNull(45_000) { runInterruptible { reader.readLine() } } ?: break
+                    if (CoreProtocol.invalidates(line)) send(Unit)
+                }
+            }.onSuccess { channel.close() }.onFailure { channel.close(it) }
+        }
+        awaitClose { stream.close() }
+    }.flowOn(io)
+}
