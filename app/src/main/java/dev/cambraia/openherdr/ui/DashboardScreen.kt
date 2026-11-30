@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import dev.cambraia.openherdr.data.TabNode
 import dev.cambraia.openherdr.data.Topology
 import dev.cambraia.openherdr.data.WorkspaceNode
+import dev.cambraia.openherdr.data.BackendId
 import dev.cambraia.openherdr.data.Connection
 import dev.cambraia.openherdr.data.ServerProfile
 import dev.cambraia.openherdr.data.Snapshot
@@ -52,6 +53,7 @@ import dev.cambraia.openherdr.protocol.AgentStatus
 interface TreeActions {
     /** Returns the new workspace's first pane. */
     suspend fun createWorkspace(label: String?, cwd: String?, command: String?): String
+    suspend fun createShell(tabId: String): String
     suspend fun createTab(workspaceId: String, label: String?, command: String?): String
     /** Splits [targetPaneId] ("right" or "down"); returns the new pane. */
     suspend fun createPane(targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?): String
@@ -63,6 +65,7 @@ interface TreeActions {
 
 private sealed interface TreeDialog {
     data object NewWorkspace : TreeDialog
+    data class NewShell(val tab: TabNode) : TreeDialog
     data class NewTab(val ws: WorkspaceNode) : TreeDialog
     data class NewPane(val tab: TabNode, val direction: String) : TreeDialog
     data class RenameWorkspace(val ws: WorkspaceNode) : TreeDialog
@@ -91,6 +94,7 @@ fun AgentsTab(
     collapsed: MutableList<String> = remember { mutableStateListOf() },
 ) {
     val profile = connection.activeProfile
+    val createWorkspace = snapshot.backends.any { it.kind.managesLayout }
     var dialog by remember { mutableStateOf<TreeDialog?>(null) }
     LazyColumn(
         state = listState,
@@ -104,7 +108,7 @@ fun AgentsTab(
                 subtitle = connection.summary(),
                 inset = 8.dp,
             ) {
-                if (connection is Connection.Connected && snapshot.loaded) {
+                if (connection is Connection.Connected && snapshot.loaded && createWorkspace) {
                     FilledTonalIconButton(onClick = { dialog = TreeDialog.NewWorkspace }, shapes = IconButtonDefaults.shapes()) {
                         Icon(Icons.Default.Add, contentDescription = "New workspace")
                     }
@@ -115,6 +119,9 @@ fun AgentsTab(
                     }
                 }
             }
+        }
+        if (snapshot.loaded && snapshot.warnings.isNotEmpty()) item(key = "backend-warning") {
+            Text(snapshot.warnings.joinToString("\n"), color = Graphite.muted)
         }
         when {
             profile == null && profiles.isEmpty() -> item(key = "first-run") {
@@ -159,13 +166,13 @@ fun AgentsTab(
                     Text(connection.summary(), color = Graphite.muted)
                 }
             }
-            snapshot.panes.isEmpty() -> item(key = "empty") {
+            snapshot.workspaces.isEmpty() && snapshot.panes.isEmpty() -> item(key = "empty") {
                 EmptyState(
                     shape = MaterialShapes.Flower.toShape(),
                     title = "No workspaces yet",
-                    body = "Create one here or in herdr. Agents and terminals show up as soon as they start.",
+                    body = if (createWorkspace) "Create one here or in herdr." else "Start a terminal in herdr-core to see it here.",
                     modifier = Modifier.padding(top = 32.dp),
-                ) { Button(onClick = { dialog = TreeDialog.NewWorkspace }) { Text("New workspace") } }
+                ) { if (createWorkspace) Button(onClick = { dialog = TreeDialog.NewWorkspace }) { Text("New workspace") } }
             }
             else -> {
                 val tree = Topology.build(snapshot)
@@ -178,13 +185,15 @@ fun AgentsTab(
                     }
                 }
                 tree.forEach { ws ->
+                    val kind = BackendId.parse(ws.workspace.id, "space").first.kind
                     item(key = "ws-${ws.workspace.id}") {
                         WorkspaceHeader(
                             ws,
                             Modifier.animateItem(),
                             collapsed = ws.workspace.id in collapsed,
                             onToggle = { if (!collapsed.remove(ws.workspace.id)) collapsed.add(ws.workspace.id) },
-                            actions = listOf(
+                            origin = kind.title.takeIf { snapshot.backends.size > 1 },
+                            actions = if (!kind.managesLayout) emptyList() else listOf(
                                 MenuAction("New tab") { dialog = TreeDialog.NewTab(ws) },
                                 MenuAction("Rename workspace") { dialog = TreeDialog.RenameWorkspace(ws) },
                                 MenuAction("Close workspace…", danger = true) { dialog = TreeDialog.CloseWorkspace(ws) },
@@ -198,7 +207,9 @@ fun AgentsTab(
                                 Modifier.animateItem().underWorkspace(),
                                 collapsed = tab.tab.id in collapsed,
                                 onToggle = { if (!collapsed.remove(tab.tab.id)) collapsed.add(tab.tab.id) },
-                                actions = listOfNotNull(
+                                actions = if (!kind.managesLayout) listOfNotNull(
+                                    MenuAction("New shell") { dialog = TreeDialog.NewShell(tab) }.takeIf { tab.tab.id in snapshot.shellTargets },
+                                ) else listOfNotNull(
                                     // A split needs a pane to split; herdr never leaves a tab without one.
                                     MenuAction("New pane to the right") { dialog = TreeDialog.NewPane(tab, "right") }.takeIf { tab.panes.isNotEmpty() },
                                     MenuAction("New pane below") { dialog = TreeDialog.NewPane(tab, "down") }.takeIf { tab.panes.isNotEmpty() },
@@ -223,6 +234,7 @@ fun AgentsTab(
             onCreate = { label, cwd, command -> onOpenPane(actions.createWorkspace(label, cwd, command)) },
             onDismiss = { dialog = null },
         )
+        is TreeDialog.NewShell -> NewShellDialog(d.tab.title, { onOpenPane(actions.createShell(d.tab.tab.id)) }, { dialog = null })
         is TreeDialog.NewTab -> CreateDialog(
             "New tab in ${d.ws.title}", withCwd = false, home = snapshot.home,
             onCreate = { label, _, command -> onOpenPane(actions.createTab(d.ws.workspace.id, label, command)) },

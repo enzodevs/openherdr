@@ -2,7 +2,8 @@ package dev.cambraia.openherdr.data
 
 import dev.cambraia.openherdr.protocol.Agent
 import dev.cambraia.openherdr.protocol.HerdrClient
-import dev.cambraia.openherdr.protocol.HerdrException
+import dev.cambraia.openherdr.protocol.CoreClient
+import dev.cambraia.openherdr.ssh.SocketUnavailable
 import dev.cambraia.openherdr.protocol.Pane
 import dev.cambraia.openherdr.protocol.PaneRead
 import dev.cambraia.openherdr.protocol.TabInfo
@@ -103,177 +104,282 @@ class ConnectionManager(
     private val _snapshot = MutableStateFlow(Snapshot())
     val snapshot: StateFlow<Snapshot> = _snapshot.asStateFlow()
 
-    @Volatile
-    private var client: HerdrClient? = null
-
-    @Volatile
-    private var link: HerdrLink? = null
-
-    @Volatile
-    private var refresh: Channel<Unit>? = null
-    private var job: Job? = null
-
-    fun connect(profile: ServerProfile) {
-        job?.cancel()
-        _snapshot.value = Snapshot()
-        job = scope.launch { run(profile) }
+    private class Active(val backend: TerminalBackend, val link: HerdrLink) {
+        val refresh = Channel<Unit>(Channel.CONFLATED)
+        var snapshot: Snapshot = Snapshot()
     }
 
-    /** Pins the key the user just confirmed and connects again. */
+    private var generation = 0L
+    private var job: Job? = null
+    private val active = mutableMapOf<BackendKind, Active>()
+
+    @Synchronized
+    fun connect(profile: ServerProfile) {
+        disconnect()
+        val token = generation
+        _connection.value = Connection.Connecting(profile, 0)
+        job = scope.launch { run(profile, token) }
+    }
+
     fun trust(state: Connection.NeedsTrust) {
         pins.put(state.failure.hostId, state.failure.pin)
         connect(state.profile)
     }
 
+    @Synchronized
     fun disconnect() {
+        generation++
         job?.cancel()
         job = null
-        client = null
-        refresh = null
-        link = null
+        active.clear()
         _connection.value = Connection.Idle
         _snapshot.value = Snapshot()
     }
 
-    suspend fun read(paneId: String, lines: Int = 300): PaneRead = requireClient().read(paneId, lines, ansi = true)
+    @Synchronized
+    private fun route(key: String, type: String): Pair<Active, String> {
+        val (id, raw) = BackendId.parse(key, type)
+        val current = active[id.kind]?.takeIf { it.backend.id == id } ?: throw IOException("Backend disconnected")
+        return current to raw
+    }
 
-    suspend fun submit(paneId: String, text: String) = requireClient().submit(paneId, text)
+    suspend fun read(paneId: String, lines: Int? = null): PaneRead {
+        val (current, raw) = route(paneId, "pane")
+        // Core can scroll an alternate-screen application when asked for history.
+        val history = lines ?: if (current.backend is CoreBackend) 0 else 300
+        return current.backend.read(raw, history).copy(paneId = paneId)
+    }
 
-    suspend fun sendKeys(paneId: String, keys: List<String>) = requireClient().sendKeys(paneId, keys)
+    suspend fun submit(paneId: String, text: String) {
+        val (current, raw) = route(paneId, "pane")
+        current.backend.submit(raw, text)
+    }
 
-    /** Runs a change on the server, then reloads the snapshot right away instead of waiting for events. */
-    suspend fun <T> change(block: suspend HerdrClient.() -> T): T =
-        requireClient().block().also { refresh?.trySend(Unit) }
+    suspend fun sendKeys(paneId: String, keys: List<String>) {
+        val (current, raw) = route(paneId, "pane")
+        current.backend.keys(raw, keys)
+    }
 
-    /** Creates a background workspace, runs [command] in it if given; returns its first pane once it is listed. */
-    suspend fun createWorkspace(label: String?, cwd: String?, command: String?): String =
-        created(change { createWorkspace(label, cwd) }, command)
+    fun files(paneId: String): RemoteFiles? {
+        val (current, raw) = runCatching { route(paneId, "pane") }.getOrNull() ?: return null
+        return current.link.files.takeUnless { current.backend is CoreBackend && '/' in raw }
+    }
 
-    suspend fun createTab(workspaceId: String, label: String?, command: String?): String =
-        created(change { createTab(workspaceId, label) }, command)
+    suspend fun upload(paneId: String, name: String, bytes: ByteArray): String {
+        val (current, raw) = route(paneId, "pane")
+        val backend = current.backend
+        return if (backend is CoreBackend && '/' in raw) backend.client.put(raw, name, bytes)
+        else withContext(io) { current.link.files?.upload(name, bytes) ?: throw IOException("File access unavailable") }
+    }
 
-    /** Adds a pane next to [targetPaneId] in its tab, named [label] if given. */
+    suspend fun markSeen(paneId: String, visibleTurn: Long) {
+        val (current, raw) = route(paneId, "pane")
+        (current.backend as? CoreBackend)?.markSeen(raw, visibleTurn)
+        current.refresh.trySend(Unit)
+    }
+
+    private fun Active.tui() = (backend as? TuiBackend)?.client ?: throw IOException("Layout action unavailable on core")
+
+    private suspend fun tuiChange(key: String, type: String, action: suspend HerdrClient.(String) -> Unit) {
+        val (current, raw) = route(key, type)
+        current.tui().action(raw)
+        current.refresh.trySend(Unit)
+    }
+
+    suspend fun renameWorkspace(key: String, label: String) = tuiChange(key, "space") { renameWorkspace(it, label) }
+    suspend fun renameTab(key: String, label: String) = tuiChange(key, "tab") { renameTab(it, label) }
+    suspend fun renamePane(key: String, label: String?) = tuiChange(key, "pane") { renamePane(it, label) }
+    suspend fun closeWorkspace(key: String) = tuiChange(key, "space") { closeWorkspace(it) }
+    suspend fun closeTab(key: String) = tuiChange(key, "tab") { closeTab(it) }
+
+    suspend fun closePane(key: String) {
+        val (current, raw) = route(key, "pane")
+        current.backend.closePane(raw)
+        current.refresh.trySend(Unit)
+    }
+
+    suspend fun createWorkspace(label: String?, cwd: String?, command: String?): String {
+        val current = synchronized(this) { active[BackendKind.Tui] } ?: throw IOException("Workspace creation unavailable")
+        return created(current, current.tui().createWorkspace(label, cwd), command)
+    }
+
+    suspend fun createTab(workspaceId: String, label: String?, command: String?): String {
+        val (current, raw) = route(workspaceId, "space")
+        return created(current, current.tui().createTab(raw, label), command)
+    }
+
     suspend fun createPane(targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?): String {
-        val pane = change { splitPane(targetPaneId, direction, cwd).also { id -> if (label != null) renamePane(id, label) } }
-        return created(pane, command)
+        val (current, raw) = route(targetPaneId, "pane")
+        val client = current.tui()
+        val pane = client.splitPane(raw, direction, cwd)
+        if (label != null) client.renamePane(pane, label)
+        return created(current, pane, command)
     }
 
-    private suspend fun created(paneId: String, command: String?): String {
-        if (!command.isNullOrBlank()) requireClient().submit(paneId, command)
-        withTimeoutOrNull(5_000) { snapshot.first { s -> s.panes.any { it.id == paneId } } }
-        return paneId
+    suspend fun createShell(tabId: String): String {
+        val (current, _) = route(tabId, "tab")
+        val target = _snapshot.value.shellTargets[tabId] ?: throw IOException("Tab is no longer available")
+        val backend = current.backend as? CoreBackend ?: throw IOException("Core shell creation unavailable")
+        return created(current, backend.createShell(target), null)
     }
 
-    /** Files on the connected host, or null while disconnected. */
-    val files: RemoteFiles?
-        get() = link?.takeIf { client != null }?.files
+    private suspend fun created(current: Active, raw: String, command: String?): String {
+        current.refresh.trySend(Unit)
+        if (!command.isNullOrBlank()) current.backend.submit(raw, command)
+        val key = current.backend.id.key("pane", raw)
+        withTimeoutOrNull(5_000) { snapshot.first { s -> s.panes.any { it.id == key } } }
+        return key
+    }
 
-    private fun requireClient(): HerdrClient = client ?: throw IOException("Not connected")
+    @Synchronized
+    private fun state(token: Long, value: Connection) {
+        if (generation == token) _connection.value = value
+    }
 
-    private suspend fun run(profile: ServerProfile) {
+    private suspend fun run(profile: ServerProfile, token: Long) {
         var attempt = 0
         while (true) {
-            _connection.value = Connection.Connecting(profile, attempt)
-            val link = try {
-                withContext(io) { connector.connect(profile) }
+            state(token, Connection.Connecting(profile, attempt))
+            try {
+                var opened: HerdrLink? = null
+                try {
+                    val link = withContext(io) { connector.connect(profile).also { opened = it } }
+                    session(profile, token, link)
+                } finally {
+                    withContext(NonCancellable + io) { opened?.close() }
+                }
             } catch (e: SshFailure.UnknownHostKey) {
-                _connection.value = Connection.NeedsTrust(profile, e)
+                state(token, Connection.NeedsTrust(profile, e))
                 return
             } catch (e: SshFailure.HostKeyChanged) {
-                _connection.value = Connection.Refused(profile, e)
+                state(token, Connection.Refused(profile, e))
                 return
             } catch (e: SshFailure.AuthRejected) {
-                _connection.value = Connection.Failed(profile, e.message ?: "Authentication failed", retrying = false)
+                state(token, Connection.Failed(profile, e.message ?: "Authentication failed", false))
                 return
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                attempt++
-                _connection.value = Connection.Failed(profile, e.message ?: "Connection failed", retrying = true)
-                delay(backoff(attempt))
-                continue
+                synchronized(this) {
+                    if (token == generation) {
+                        active.clear()
+                        _snapshot.value = Snapshot()
+                        state(token, Connection.Failed(profile, e.message ?: "Connection lost", true))
+                    }
+                }
             }
-
-            var lost: Throwable? = null
-            try {
-                attempt = 0
-                session(profile, link)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lost = e
-            } finally {
-                client = null
-                refresh = null
-                this.link = null
-                withContext(NonCancellable + io) { runCatching { link.close() } }
-            }
-            attempt++
-            _connection.value = Connection.Failed(profile, lost.describe("Connection lost"), retrying = true)
-            delay(backoff(attempt))
+            delay(backoff(++attempt))
         }
     }
 
-    private suspend fun session(profile: ServerProfile, link: HerdrLink) = coroutineScope {
-        val herdr = HerdrClient(link, io)
-        herdr.ping()
-        this@ConnectionManager.link = link
-        client = herdr
-        _connection.value = Connection.Connected(profile)
-
-        val refresh = Channel<Unit>(Channel.CONFLATED)
-        this@ConnectionManager.refresh = refresh
-        val subscribedPanes = MutableStateFlow<Set<String>?>(null)
-        refresh.trySend(Unit)
-        val home = withContext(io) { runCatching { link.files?.home }.getOrNull() }
-
-        launch {
-            var previous: List<Agent>? = null
-            for (signal in refresh) {
-                val agents = herdr.agents()
-                val workspaces = herdr.workspaces()
-                val tabs = herdr.tabs()
-                val panes = herdr.panes()
-                // One read per plain pane; a pane that closed meanwhile just has no command.
-                val commands = panes.filter { it.agent == null }.associate { pane ->
-                    pane.id to runCatching { herdr.processInfo(pane.id).command }.getOrNull()
-                }
-                AgentAlerts.transitions(previous, agents).takeIf { it.isNotEmpty() }?.let { onAlerts(profile, it) }
-                previous = agents
-                _snapshot.value = Snapshot(agents, workspaces, tabs, panes, commands, home, loaded = true, revision = _snapshot.value.revision + 1)
-                subscribedPanes.value = agents.mapTo(sortedSetOf()) { it.paneId }
+    private suspend fun discover(kind: BackendKind, profile: ServerProfile, link: HerdrLink): TerminalBackend? {
+        if (kind == BackendKind.Tui) {
+            val client = HerdrClient(link, io)
+            return try {
+                require(client.ping() > 0) { "Invalid TUI ping reply" }
+                TuiBackend(BackendId(profile.id, kind, link.socketPath), client)
+            } catch (_: SocketUnavailable) { null }
+        }
+        var problem: Exception? = null
+        for (open in withContext(io) { link.coreOpeners(profile.coreSocketPath) }) {
+            try {
+                val client = CoreClient(open, io)
+                return CoreBackend(BackendId(profile.id, kind, client.hello()), client)
+            } catch (_: SocketUnavailable) {
+                continue
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                problem = e
             }
         }
+        if (problem != null) throw problem
+        return null
+    }
 
+    private suspend fun session(profile: ServerProfile, token: Long, link: HerdrLink): Unit = coroutineScope {
+        val outcomes = mutableMapOf<BackendKind, String?>()
+        fun publish(kind: BackendKind, current: Active?, issue: String?) = synchronized(this@ConnectionManager) {
+            if (generation != token) return@synchronized
+            outcomes[kind] = issue
+            if (current == null) active.remove(kind) else active[kind] = current
+            val parts = BackendKind.entries.mapNotNull { active[it]?.snapshot }
+            val warnings = outcomes.values.filterNotNull() + parts.flatMap { it.warnings }
+            _snapshot.value = Snapshot(parts.flatMap { it.agents }, parts.flatMap { it.workspaces },
+                parts.flatMap { it.tabs }, parts.flatMap { it.panes }, parts.flatMap { it.commands.entries }.associate { it.toPair() },
+                home = link.files?.home, loaded = parts.isNotEmpty(), revision = _snapshot.value.revision + 1,
+                backends = parts.flatMap { it.backends }.toSet(),
+                shellTargets = parts.flatMap { it.shellTargets.entries }.associate { it.toPair() },
+                turns = parts.flatMap { it.turns.entries }.associate { it.toPair() }, warnings = warnings)
+            if (parts.isNotEmpty()) state(token, Connection.Connected(profile))
+            else if (outcomes.size == BackendKind.entries.size)
+                state(token, Connection.Failed(profile, warnings.joinToString(" · ").ifBlank { "No running herdr sockets found" }, true))
+        }
+        for (kind in BackendKind.entries) launch {
+            var attempt = 0
+            while (true) {
+                try {
+                    val backend = discover(kind, profile, link)
+                    if (backend == null) {
+                        publish(kind, null, null)
+                        delay(pollMillis)
+                        continue
+                    }
+                    val current = Active(backend, link)
+                    watch(current) { raw, previous ->
+                        val next = raw.qualified(backend.id)
+                        synchronized(this@ConnectionManager) {
+                            if (generation == token) {
+                                current.snapshot = next
+                                publish(kind, current, null)
+                                AgentAlerts.transitions(previous, next.agents).takeIf { it.isNotEmpty() }?.let { onAlerts(profile, it) }
+                            }
+                        }
+                        attempt = 0
+                        next.agents
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    publish(kind, null, if (e is SocketUnavailable) null else "${kind.title}: ${e.message}")
+                    delay(backoff(++attempt))
+                }
+            }
+        }
+        while (true) {
+            delay(livenessMillis)
+            if (!link.isConnected) throw IOException("SSH session closed")
+        }
+    }
+
+    private suspend fun watch(current: Active, publish: (Snapshot, List<Agent>?) -> List<Agent>): Unit = coroutineScope {
+        val backend = current.backend
+        val subscription = MutableStateFlow<Set<String>?>(if (backend is CoreBackend) emptySet() else null)
         launch {
-            // collectLatest reopens the subscription whenever the set of agent panes changes.
-            subscribedPanes.collectLatest { panes ->
+            subscription.collectLatest { panes ->
                 if (panes == null) return@collectLatest
                 while (true) {
                     try {
-                        herdr.subscribe(panes).collect { refresh.trySend(Unit) }
-                    } catch (e: HerdrException) {
-                        // events_lost and similar: resubscribe and reconcile with a fresh read.
+                        backend.events(panes).collect { current.refresh.trySend(Unit) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // A fresh read below also tests whether this backend needs rediscovery.
                     }
-                    refresh.trySend(Unit)
+                    current.refresh.trySend(Unit)
                     delay(1_000)
                 }
             }
         }
-
-        var sincePoll = 0L
-        while (true) {
-            delay(livenessMillis)
-            if (!link.isConnected) throw IOException("SSH session closed")
-            sincePoll += livenessMillis
-            if (sincePoll >= pollMillis) {
-                sincePoll = 0
-                refresh.trySend(Unit)
-            }
+        launch { while (true) { delay(pollMillis); current.refresh.trySend(Unit) } }
+        var previous: List<Agent>? = null
+        if (backend is TuiBackend) current.refresh.trySend(Unit) // core starts with its subscription ack
+        for (signal in current.refresh) {
+            val snapshot = backend.snapshot()
+            previous = publish(snapshot, previous)
+            if (backend is TuiBackend) subscription.value = snapshot.agents.mapTo(sortedSetOf()) { it.paneId }
         }
     }
 
     private fun backoff(attempt: Int): Long = (1_000L shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(30_000)
-
-    private fun Throwable?.describe(fallback: String): String = this?.message?.takeIf { it.isNotBlank() } ?: fallback
 }

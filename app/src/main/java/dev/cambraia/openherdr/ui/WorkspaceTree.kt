@@ -117,6 +117,7 @@ data class MenuAction(val label: String, val danger: Boolean = false, val onClic
 
 @Composable
 fun Overflow(description: String, actions: List<MenuAction>) {
+    if (actions.isEmpty()) return
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Default.MoreVert, contentDescription = description, tint = Graphite.muted) }
@@ -133,7 +134,7 @@ fun Overflow(description: String, actions: List<MenuAction>) {
 
 /** A workspace is the parent: the larger title, with its tabs hanging from a rail underneath. */
 @Composable
-fun WorkspaceHeader(node: WorkspaceNode, modifier: Modifier = Modifier, collapsed: Boolean, onToggle: () -> Unit, actions: List<MenuAction>) {
+fun WorkspaceHeader(node: WorkspaceNode, modifier: Modifier = Modifier, origin: String? = null, collapsed: Boolean, onToggle: () -> Unit, actions: List<MenuAction>) {
     val turn by animateFloatAsState(if (collapsed) 0f else 90f, label = "fold")
     Row(
         modifier.fillMaxWidth().padding(top = 14.dp).clip(RoundedCornerShape(14.dp))
@@ -151,7 +152,7 @@ fun WorkspaceHeader(node: WorkspaceNode, modifier: Modifier = Modifier, collapse
                 modifier = Modifier.weight(1f, fill = false),
             )
             Text(
-                "  ${plural(node.tabs.size, "tab")} · ${plural(node.panes.size, "pane")}",
+                listOfNotNull(origin, plural(node.tabs.size, "tab"), plural(node.panes.size, "pane")).joinToString(" · ", prefix = "  "),
                 style = MaterialTheme.typography.labelMedium,
                 color = Graphite.faint,
                 maxLines = 1,
@@ -287,6 +288,11 @@ fun RenameDialog(title: String, initial: String, allowEmpty: Boolean = false, on
 }
 
 /** New workspace (with a directory) or new tab; both can start a command right away. */
+@Composable
+fun NewShellDialog(tab: String, onCreate: suspend () -> Unit, onDismiss: () -> Unit) {
+    ActionDialog("New shell in $tab", "Create", onConfirm = onCreate, onDismiss = onDismiss) {}
+}
+
 @Composable
 fun CreateDialog(
     title: String,

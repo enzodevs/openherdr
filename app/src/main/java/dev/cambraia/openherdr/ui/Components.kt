@@ -147,8 +147,8 @@ fun segmentShape(index: Int, count: Int): Shape {
 
 /** Terminal output with its ANSI colors, on a fixed dark terminal background. */
 @Composable
-fun TerminalText(raw: String, modifier: Modifier = Modifier) {
-    val text = remember(raw) { Ansi.parse(raw).toAnnotated() }
+fun TerminalText(raw: String, modifier: Modifier = Modifier, ansi: Boolean = true) {
+    val text = remember(raw, ansi) { if (ansi) Ansi.parse(raw).toAnnotated() else AnnotatedString(raw) }
     SelectionContainer(modifier) {
         Text(text, color = Terminal.foreground, fontFamily = Mono, fontSize = 12.sp, lineHeight = 17.sp)
     }

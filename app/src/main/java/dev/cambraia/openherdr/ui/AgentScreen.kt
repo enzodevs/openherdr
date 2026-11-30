@@ -129,6 +129,7 @@ import dev.cambraia.openherdr.data.PaneNode
 import dev.cambraia.openherdr.data.Topology
 import dev.cambraia.openherdr.protocol.AgentStatus
 import dev.cambraia.openherdr.protocol.PaneRead
+import dev.cambraia.openherdr.data.BackendKind
 import dev.cambraia.openherdr.protocol.Ansi
 import dev.cambraia.openherdr.transcript.ChatFeed
 import dev.cambraia.openherdr.transcript.QuestionKeys
@@ -164,6 +165,10 @@ fun AgentScreen(
     home: String?,
     revision: Long,
     files: () -> RemoteFiles?,
+    backend: BackendKind,
+    turn: Long?,
+    onSeen: suspend (Long) -> Unit,
+    upload: suspend (String, ByteArray) -> String,
     dictation: Dictation,
     drafts: Drafts,
     draftKey: String,
@@ -176,7 +181,8 @@ fun AgentScreen(
     onBack: () -> Unit,
 ) {
     val agent = node?.agent
-    val chatCapable = agent?.let(TranscriptLocator::format) != null
+    val chatCapable = agent?.let(TranscriptLocator::format) != null &&
+        (backend != BackendKind.Core || (agent.session != null && files() != null))
     // Keyed on chatCapable too: a shell that becomes an agent opens on its chat.
     var mode by rememberSaveable(paneId, chatCapable) { mutableIntStateOf(if (chatCapable) 0 else 1) }
     val showChat = mode == 0 && chatCapable
@@ -224,7 +230,7 @@ fun AgentScreen(
         answered = answered + question.key
         haptics.performHapticFeedback(HapticFeedbackType.Confirm)
         scope.launch {
-            val screen = runCatching { read(paneId).text }.getOrNull()?.let { Ansi.parse(it).text }
+            val screen = runCatching { read(paneId).text }.getOrNull()?.let { if (backend.ansi) Ansi.parse(it).text else it }
             val keys = screen?.let { QuestionKeys.choose(question.questions[0], index, it) }
             if (keys == null) {
                 answered = answered - question.key
@@ -302,11 +308,10 @@ fun AgentScreen(
         scope.launch {
             val path = withContext(Dispatchers.IO) {
                 runCatching {
-                    val remote = files() ?: error("Not connected")
                     val type = context.contentResolver.getType(uri)
                     val bytes = context.contentResolver.openInputStream(uri)!!.use { it.readNBytes(MAX_ATTACHMENT + 1) }
                     if (bytes.size > MAX_ATTACHMENT) error("Larger than ${MAX_ATTACHMENT / 1_000_000} MB")
-                    remote.upload("attachment." + (MimeTypeMap.getSingleton().getExtensionFromMimeType(type) ?: "bin"), bytes)
+                    upload("attachment." + (MimeTypeMap.getSingleton().getExtensionFromMimeType(type) ?: "bin"), bytes)
                 }
             }
             attaching = false
@@ -318,6 +323,12 @@ fun AgentScreen(
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.GetContent(), ::attach)
 
     LaunchedEffect(Unit) { dictation.refresh() }
+    LaunchedEffect(paneId, turn, online) {
+        if (online && turn != null) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            try { onSeen(turn) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Could not mark seen") }
+        }
+    }
 
     // Closed here or on the PC: once the pane has been seen and is gone, leave.
     LaunchedEffect(node == null) {
@@ -376,8 +387,8 @@ fun AgentScreen(
         Column(Modifier.fillMaxSize().imePadding()) {
             PaneHeader(
                 node, paneId, home, chatCapable, mode, onMode = { mode = it }, onBack = onBack,
-                actions = listOf(
-                    MenuAction("Rename pane") { renaming = true },
+                actions = listOfNotNull(
+                    MenuAction("Rename pane") { renaming = true }.takeIf { backend.managesLayout },
                     MenuAction("Close pane…", danger = true) { closing = true },
                 ),
             )
@@ -391,7 +402,7 @@ fun AgentScreen(
                     if (chatMode) {
                         ChatView(chat, answered, onAnswer = ::answer, onOpenTerminal = { mode = 1 }, sent = sent, working = agent?.status == AgentStatus.Working)
                     } else {
-                        TerminalView(output)
+                        TerminalView(output, backend.ansi)
                     }
                 }
             }
@@ -827,7 +838,7 @@ private fun OptionRow(number: Int, option: ChatItem.Option, enabled: Boolean, on
 }
 
 @Composable
-private fun TerminalView(output: String) {
+private fun TerminalView(output: String, ansi: Boolean) {
     val scroll = rememberScrollState()
     LaunchedEffect(output) {
         if (scroll.maxValue - scroll.value < 400) scroll.animateScrollTo(scroll.maxValue)
@@ -837,7 +848,7 @@ private fun TerminalView(output: String) {
         shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
     ) {
-        Box(Modifier.verticalScroll(scroll).padding(16.dp)) { TerminalText(output.ifEmpty { "…" }) }
+        Box(Modifier.verticalScroll(scroll).padding(16.dp)) { TerminalText(output.ifEmpty { "…" }, ansi = ansi) }
     }
 }
 

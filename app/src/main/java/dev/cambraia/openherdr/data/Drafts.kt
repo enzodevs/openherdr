@@ -19,6 +19,15 @@ class Drafts(private val prefs: SharedPreferences) {
         prefs.edit().apply { if (text.isEmpty()) remove(key) else putString(key, text) }.apply()
     }
 
+    /** Adopt a pre-backend TUI draft after opening its original profile and pane. */
+    fun migrate(old: String, key: String) {
+        val legacy = texts[old] ?: return
+        val merged = join(legacy, texts[key].orEmpty())
+        prefs.edit().remove(old).putString(key, merged).apply()
+        texts.remove(old)
+        texts[key] = merged
+    }
+
     /** Adds dictated [text] after what is already there. */
     fun append(key: String, text: String) {
         set(key, join(get(key), text))

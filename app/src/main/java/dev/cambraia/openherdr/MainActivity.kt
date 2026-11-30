@@ -18,6 +18,9 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import dev.cambraia.openherdr.data.BackendId
+import dev.cambraia.openherdr.data.BackendKind
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,7 +74,8 @@ class MainActivity : ComponentActivity() {
     private fun handle(intent: Intent?) {
         val pane = intent?.getStringExtra(EXTRA_PANE_ID) ?: return
         intent.removeExtra(EXTRA_PANE_ID)
-        if (app.connections.connection.value != Connection.Idle) nav.openAgent(pane)
+        val backend = runCatching { BackendId.parse(pane, "pane").first }.getOrNull()
+        if (backend != null && backend.profile == app.connections.connection.value.activeProfile?.id) nav.openAgent(pane)
     }
 
     companion object {
@@ -192,35 +196,47 @@ private fun ScreenContent(
             DeviceKeyScreen(info = info, onRegenerate = { info = null; generation++ }, onBack = { nav.pop() })
         }
 
-        is Screen.Agent -> AgentScreen(
-            paneId = screen.paneId,
-            node = remember(snapshot) { Topology.find(Topology.build(snapshot), screen.paneId) },
-            home = snapshot.home,
-            revision = snapshot.revision,
-            files = { app.connections.files },
-            dictation = app.dictation,
-            drafts = app.drafts,
-            draftKey = "${connection.activeProfile?.id}/${screen.paneId}",
-            online = connection is Connection.Connected,
-            read = { app.connections.read(it) },
-            submit = { pane, text -> app.connections.submit(pane, text) },
-            sendKeys = { pane, keys -> app.connections.sendKeys(pane, keys) },
-            onRename = { label -> app.connections.change { renamePane(screen.paneId, label) } },
-            onClose = { app.connections.change { closePane(screen.paneId) } },
-            onBack = { nav.pop() },
-        )
+        is Screen.Agent -> key(screen.paneId) {
+            val (backend, raw) = BackendId.parse(screen.paneId, "pane")
+            LaunchedEffect(screen.paneId) {
+                if (backend.kind == BackendKind.Tui)
+                    app.drafts.migrate("${backend.profile}/$raw", screen.paneId)
+            }
+            AgentScreen(
+                paneId = screen.paneId,
+                node = remember(snapshot) { Topology.find(Topology.build(snapshot), screen.paneId) },
+                home = snapshot.home,
+                revision = snapshot.revision,
+                files = { app.connections.files(screen.paneId) },
+                backend = backend.kind,
+                turn = snapshot.turns[screen.paneId],
+                onSeen = { app.connections.markSeen(screen.paneId, it) },
+                upload = { name, bytes -> app.connections.upload(screen.paneId, name, bytes) },
+                dictation = app.dictation,
+                drafts = app.drafts,
+                draftKey = screen.paneId,
+                online = connection is Connection.Connected,
+                read = { app.connections.read(it) },
+                submit = { pane, text -> app.connections.submit(pane, text) },
+                sendKeys = { pane, keys -> app.connections.sendKeys(pane, keys) },
+                onRename = { label -> app.connections.renamePane(screen.paneId, label) },
+                onClose = { app.connections.closePane(screen.paneId) },
+                onBack = { nav.pop() },
+            )
+        }
     }
 }
 
 private class TreeActionsImpl(private val connections: ConnectionManager) : TreeActions {
     override suspend fun createWorkspace(label: String?, cwd: String?, command: String?) = connections.createWorkspace(label, cwd, command)
+    override suspend fun createShell(tabId: String) = connections.createShell(tabId)
     override suspend fun createTab(workspaceId: String, label: String?, command: String?) = connections.createTab(workspaceId, label, command)
     override suspend fun createPane(targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?) =
         connections.createPane(targetPaneId, direction, cwd, label, command)
-    override suspend fun renameWorkspace(workspaceId: String, label: String) = connections.change { renameWorkspace(workspaceId, label) }
-    override suspend fun renameTab(tabId: String, label: String) = connections.change { renameTab(tabId, label) }
-    override suspend fun closeWorkspace(workspaceId: String) = connections.change { closeWorkspace(workspaceId) }
-    override suspend fun closeTab(tabId: String) = connections.change { closeTab(tabId) }
+    override suspend fun renameWorkspace(workspaceId: String, label: String) = connections.renameWorkspace(workspaceId, label)
+    override suspend fun renameTab(tabId: String, label: String) = connections.renameTab(tabId, label)
+    override suspend fun closeWorkspace(workspaceId: String) = connections.closeWorkspace(workspaceId)
+    override suspend fun closeTab(tabId: String) = connections.closeTab(tabId)
 }
 
 private fun DeviceKey.Protection.label(): String = when (this) {

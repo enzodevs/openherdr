@@ -111,6 +111,7 @@ class ConnectionManagerTest {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val profile = ServerProfile(name = "pc", host = "10.0.0.2", user = "user")
+    private fun key(type: String, raw: String) = BackendId(profile.id, BackendKind.Tui, "default").key(type, raw)
     private val pin = HostKeyPin("ssh-ed25519", "AAAA")
     private val alerts = CopyOnWriteArrayList<AgentAlert>()
 
@@ -143,7 +144,7 @@ class ConnectionManagerTest {
         assertEquals(pin, pins.get("10.0.0.2"))
         waitFor("connected", { m.connection.value }) { it is Connection.Connected }
         val snap = waitFor("loaded", { m.snapshot.value }) { it.loaded }
-        assertEquals(listOf("w1:p1"), snap.agents.map { it.paneId })
+        assertEquals(listOf(key("pane", "w1:p1")), snap.agents.map { it.paneId })
     }
 
     @Test
@@ -214,10 +215,10 @@ class ConnectionManagerTest {
         val m = manager({ herdr.link() })
         m.connect(profile)
         val snap = waitFor("loaded", { m.snapshot.value }) { it.loaded }
-        assertEquals(listOf("w1:p1", "w2:p1", "w2:p2"), snap.panes.map { it.id })
-        assertEquals(listOf("w1:t1", "w2:t1"), snap.tabs.map { it.id })
-        assertEquals("just qa-tunnel", snap.commands["w2:p1"])
-        assertEquals(null, snap.commands["w2:p2"])
+        assertEquals(listOf("w1:p1", "w2:p1", "w2:p2").map { key("pane", it) }, snap.panes.map { it.id })
+        assertEquals(listOf("w1:t1", "w2:t1").map { key("tab", it) }, snap.tabs.map { it.id })
+        assertEquals("just qa-tunnel", snap.commands[key("pane", "w2:p1")])
+        assertEquals(null, snap.commands[key("pane", "w2:p2")])
         // Agents are never asked for process info: their card shows the agent instead.
         val asked = herdr.methods.filter { it.startsWith("pane.process_info") }.toSet()
         assertEquals(setOf("pane.process_info w2:p1", "pane.process_info w2:p2"), asked)
@@ -229,8 +230,8 @@ class ConnectionManagerTest {
         val m = manager({ herdr.link() })
         m.connect(profile)
         waitFor("loaded", { m.snapshot.value }) { it.loaded }
-        runBlocking { m.change { renameTab("w2:t1", "logs") } }
+        runBlocking { m.renameTab(key("tab", "w2:t1"), "logs") }
         val snap = waitFor("renamed", { m.snapshot.value }) { s -> s.tabs.any { it.label == "logs" } }
-        assertEquals("logs", snap.tabs.single { it.id == "w2:t1" }.label)
+        assertEquals("logs", snap.tabs.single { it.id == key("tab", "w2:t1") }.label)
     }
 }

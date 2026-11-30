@@ -63,12 +63,12 @@ class Notifier(private val context: Context) {
                 .setContentIntent(openApp(alert.agent.paneId))
                 .build()
             @Suppress("MissingPermission") // checked by canPost()
-            manager.notify(TAG_ALERT, alert.agent.paneId.hashCode(), notification)
+            manager.notify("$TAG_ALERT/${alert.agent.paneId}", 0, notification)
         }
     }
 
     fun clearAlerts() = manager.activeNotifications
-        .filter { it.tag == TAG_ALERT }
+        .filter { it.tag == TAG_ALERT || it.tag?.startsWith("$TAG_ALERT/") == true }
         .forEach { manager.cancel(it.tag, it.id) }
 
     private fun canPost(): Boolean =
@@ -77,9 +77,12 @@ class Notifier(private val context: Context) {
     private fun openApp(paneId: String?): PendingIntent {
         val intent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            .apply { paneId?.let { putExtra(MainActivity.EXTRA_PANE_ID, it) } }
+            .apply {
+                identifier = paneId // extras alone do not distinguish PendingIntents
+                paneId?.let { putExtra(MainActivity.EXTRA_PANE_ID, it) }
+            }
         return PendingIntent.getActivity(
-            context, paneId?.hashCode() ?: 0, intent,
+            context, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
