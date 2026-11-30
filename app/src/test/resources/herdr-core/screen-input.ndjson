@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":33,"method":"terminal.read","params":{"terminal":"t2","lines":0}}
+{"id":33,"jsonrpc":"2.0","result":{"complete":true,"how":"screen","text":"READY"}}
+{"jsonrpc":"2.0","id":36,"method":"terminal.send","params":{"terminal":"t2","text":"fixture prompt"}}
+{"id":36,"jsonrpc":"2.0","result":{"started":false,"status":"done","turn":1}}
+{"jsonrpc":"2.0","id":37,"method":"terminal.keys","params":{"terminal":"t2","keys":["enter","esc","tab","up","down","left","right","ctrl+c","shift+tab","backspace"]}}
+{"id":37,"jsonrpc":"2.0","result":{"status":"done","turn":1}}
+{"jsonrpc":"2.0","id":39,"method":"terminal.read","params":{"terminal":"t2","lines":10}}
+{"id":39,"jsonrpc":"2.0","result":{"complete":true,"how":"history","text":"READY\n1b5b3230307e666978747572652070726f6d70741b5b3230317e\n0d\n0d\n1b\n09\n1b5b41\n1b5b42\n1b5b44\n1b5b43\n03\n1b5b5a\n7f"}}

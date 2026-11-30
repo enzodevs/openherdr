@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","id":48,"method":"events.subscribe","params":{}}
+{"id":48,"jsonrpc":"2.0","result":{"channel":null,"seq":0,"terminals":[{"address":"t2","argv":["/usr/bin/python3","/tmp/core-fixture/probe.py"],"cols":80,"created_ms":1796070796861,"cwd":"/tmp/core-fixture/home","die_with_parent":false,"exit_code":null,"finished_ms":1796070803200,"identity":"ghostty","keep":false,"labels":{"herdr.seen":"1"},"name":null,"notify":true,"parent":null,"pid":2263121,"reason":"killed","reported":true,"rm":false,"rows":8,"screen":"exact","signal":1,"state":"finished","status":null,"status_ms":1796070803200,"template":null,"title":"Fixture terminal","turn":1}]}}
+{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":0}}
+{"jsonrpc":"2.0","id":49,"method":"doc.get","params":{"name":"herdr-app"}}
+{"id":49,"jsonrpc":"2.0","result":{"value":{"spaces":[{"folder":"/tmp/core-fixture/home","id":"sp1","name":"Fixture","tabs":[{"id":"tb1","name":"Shell","root":{"content":{"terminal":"t1"},"id":"p1","type":"block"}}]}]},"version":1}}

@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":28,"method":"doc.get","params":{"name":"herdr-app"}}
+{"id":28,"jsonrpc":"2.0","result":{"value":null,"version":0}}
+{"jsonrpc":"2.0","id":29,"method":"doc.set","params":{"name":"herdr-app","value":{"spaces":[{"id":"sp1","name":"Fixture","folder":"/tmp/core-fixture/home","tabs":[{"id":"tb1","name":"Shell","root":{"id":"p1","type":"block","content":{"terminal":"t1"}}}]}]},"version":0}}
+{"id":29,"jsonrpc":"2.0","result":{"version":1}}
+{"jsonrpc":"2.0","id":30,"method":"doc.get","params":{"name":"herdr-app"}}
+{"id":30,"jsonrpc":"2.0","result":{"value":{"spaces":[{"folder":"/tmp/core-fixture/home","id":"sp1","name":"Fixture","tabs":[{"id":"tb1","name":"Shell","root":{"content":{"terminal":"t1"},"id":"p1","type":"block"}}]}]},"version":1}}
+{"jsonrpc":"2.0","id":31,"method":"doc.set","params":{"name":"herdr-app","value":{"spaces":[{"id":"sp1","name":"Fixture","folder":"/tmp/core-fixture/home","tabs":[{"id":"tb1","name":"Shell","root":{"id":"p1","type":"block","content":{"terminal":"t1"}}}]}]},"version":0}}
+{"error":{"code":-32000,"data":{"hint":"read doc.get and retry with its version","kind":"conflict"},"message":"document \"herdr-app\" is at version 1, not 0"},"id":31,"jsonrpc":"2.0"}

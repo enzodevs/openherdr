@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":40,"method":"terminal.put","params":{"terminal":"t2","name":"fixture.txt","data":"b2sK"}}
+{"id":40,"jsonrpc":"2.0","result":{"bytes":3,"path":"/tmp/core-fixture/state/herdr-core/fixture/files/t2/fixture.txt"}}
+{"jsonrpc":"2.0","id":41,"method":"file.write","params":{"path":"/tmp/core-fixture/home/example.txt","data":"b2sK"}}
+{"id":41,"jsonrpc":"2.0","result":{"bytes":3,"path":"/tmp/core-fixture/home/example.txt"}}
