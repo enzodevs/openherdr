@@ -56,7 +56,7 @@ import kotlinx.coroutines.launch
 
 /** Any pane as a card: agent avatar or terminal mark, what it is, and where it runs. */
 @Composable
-fun PaneCard(node: PaneNode, home: String?, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun PaneCard(node: PaneNode, home: String?, modifier: Modifier = Modifier, offline: Boolean = false, onClick: () -> Unit) {
     val blocked = node.agent?.status == AgentStatus.Blocked
     Panel(
         modifier.fillMaxWidth(),
@@ -79,7 +79,8 @@ fun PaneCard(node: PaneNode, home: String?, modifier: Modifier = Modifier, onCli
                 }
                 node.cwd?.let { CwdLine(Topology.tilde(it, home)) }
             }
-            node.agent?.let { StatusPill(it.status) }
+            if (offline) Text("Offline", style = MaterialTheme.typography.labelMedium, color = Graphite.muted)
+            else node.agent?.let { StatusPill(it.status) }
         }
     }
 }

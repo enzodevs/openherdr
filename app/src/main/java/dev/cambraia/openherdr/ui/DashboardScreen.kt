@@ -181,7 +181,7 @@ fun AgentsTab(
                 if (waiting.isNotEmpty()) {
                     item(key = "needs") { SectionLabel("Needs you", trailing = "${waiting.size}", modifier = Modifier.animateItem()) }
                     items(waiting, key = { "needs-${it.id}" }) { node ->
-                        PaneCard(node, snapshot.home, Modifier.animateItem()) { onOpenPane(node.id) }
+                        PaneCard(node, snapshot.home, Modifier.animateItem(), offline = BackendId.parse(node.id, "pane").first !in snapshot.backends) { onOpenPane(node.id) }
                     }
                 }
                 tree.forEach { ws ->
@@ -221,7 +221,7 @@ fun AgentsTab(
                             )
                         }
                         if (tab.tab.id !in collapsed) items(tab.panes, key = { it.id }) { node ->
-                            PaneCard(node, snapshot.home, Modifier.animateItem().underWorkspace()) { onOpenPane(node.id) }
+                            PaneCard(node, snapshot.home, Modifier.animateItem().underWorkspace(), offline = !online) { onOpenPane(node.id) }
                         }
                     }
                 }
@@ -236,7 +236,7 @@ fun AgentsTab(
             onCreate = { label, cwd, command -> onOpenPane(actions.createWorkspace(label, cwd, command)) },
             onDismiss = { dialog = null },
         )
-        is TreeDialog.NewShell -> if (d.tab.tab.id !in snapshot.shellTargets) {
+        is TreeDialog.NewShell -> if (d.tab.tab.id !in snapshot.shellTargets || BackendId.parse(d.tab.tab.id, "tab").first !in snapshot.backends) {
             androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
         } else NewShellDialog(d.tab.title, { onOpenPane(actions.createShell(d.tab.tab.id)) }, { dialog = null })
         is TreeDialog.NewTab -> CreateDialog(
