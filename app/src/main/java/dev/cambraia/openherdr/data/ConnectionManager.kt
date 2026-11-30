@@ -287,7 +287,8 @@ class ConnectionManager(
             try {
                 val client = CoreClient(open, io)
                 return CoreBackend(BackendId(profile.id, kind, client.hello()), client)
-            } catch (_: SocketUnavailable) {
+            } catch (e: SocketUnavailable) {
+                if (e.configured) throw e
                 continue
             } catch (e: CancellationException) {
                 throw e
@@ -352,8 +353,8 @@ class ConnectionManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    publish(kind, null, if (e is SocketUnavailable) null else "${kind.title}: ${e.message}")
-                    delay(backoff(++attempt))
+                    publish(kind, null, if (e is SocketUnavailable && !e.configured) null else "${kind.title}: ${e.message}")
+                    delay(if (e is SocketUnavailable) absenceBackoff(++attempt) else backoff(++attempt))
                 }
             }
         }

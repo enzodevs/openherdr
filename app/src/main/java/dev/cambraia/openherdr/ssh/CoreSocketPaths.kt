@@ -1,21 +1,21 @@
 package dev.cambraia.openherdr.ssh
 
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonPrimitive
+import org.tomlj.Toml
 
 internal object CoreSocketPaths {
-    fun candidates(home: String, uid: Long?, configured: String?): List<String> = listOfNotNull(
-        configured, uid?.let { "/run/user/$it/herdr-core/default.sock" },
-        "${home.trimEnd('/')}/.local/state/herdr-core/default/default.sock",
-    ).distinct()
+    fun candidates(home: String, uid: Long?, configured: String?): List<String> =
+        if (configured != null) listOf(configured) else listOfNotNull(
+            uid?.let { "/run/user/$it/herdr-core/default.sock" },
+            "${home.trimEnd('/')}/.local/state/herdr-core/default/default.sock",
+        )
 
-    // Core's root TOML socket setting is a path. Stop at the first table header.
-    private val setting = Regex("""^\s*(?:socket|"socket"|'socket')\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$""")
     fun configSocket(config: String): String? {
-        val literal = config.lineSequence().takeWhile { !it.trimStart().startsWith('[') }
-            .mapNotNull { setting.matchEntire(it)?.groupValues?.get(1) }.firstOrNull() ?: return null
-        val path = if (literal.startsWith('\'')) literal.drop(1).dropLast(1)
-            else runCatching { Json.parseToJsonElement(literal).jsonPrimitive.content }.getOrNull()
-        return path?.takeIf { it.startsWith('/') && '\u0000' !in it }
+        val table = Toml.parse(config)
+        require(!table.hasErrors()) { "Invalid herdr-core config.toml: ${table.errors().first()}" }
+        val value = table.get("socket") ?: return null
+        require(value is String && value.startsWith('/') && '\u0000' !in value) {
+            "The socket in herdr-core config.toml must be an absolute path"
+        }
+        return value
     }
 }

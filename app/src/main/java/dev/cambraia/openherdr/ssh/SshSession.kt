@@ -21,7 +21,7 @@ data class SshTarget(val host: String, val port: Int, val user: String, val herd
         get() = if (port == 22) host else "[$host]:$port"
 }
 
-class SocketUnavailable(path: String, cause: Throwable) : IOException("Cannot connect to socket $path", cause)
+class SocketUnavailable(path: String, cause: Throwable, val configured: Boolean = false) : IOException("Cannot connect to socket $path", cause)
 class ForwardDenied(path: String, cause: Throwable, confirmed: Boolean = true) : IOException(
     if (confirmed) "SSH server denied socket forwarding to $path"
     else "SSH forwarding failed for existing socket $path. Check forwarding policy, socket permissions and whether it is listening.",
@@ -58,17 +58,19 @@ class SshSession private constructor(
     override val files: RemoteFiles get() = sftpFiles
 
     override fun coreOpeners(explicit: String?): List<StreamOpener> {
-        val paths = if (explicit != null) listOf(explicit) else {
-            val config = try {
-                val path = "$homeDir/.config/herdr-core/config.toml"
-                sftpFiles.size(path)?.takeIf { it in 1..262144 }?.let {
-                    CoreSocketPaths.configSocket(sftpFiles.read(path, 0, it.toInt()).decodeToString())
-                }
-            } catch (_: SftpException) { null }
-            val uid = try { sftpFiles.homeUid() } catch (_: SftpException) { null }
-            CoreSocketPaths.candidates(homeDir, uid, config)
+        val configured = explicit ?: run {
+            val path = "$homeDir/.config/herdr-core/config.toml"
+            sftpFiles.size(path)?.let { size ->
+                require(size in 0..262144) { "herdr-core config.toml exceeds 256 KiB" }
+                val bytes = sftpFiles.read(path, 0, size.toInt() + 1)
+                require(bytes.size.toLong() == size) { "herdr-core config.toml changed during discovery" }
+                CoreSocketPaths.configSocket(bytes.decodeToString(throwOnInvalidSequence = true))
+            }
         }
-        return paths.map { path -> StreamOpener { open(path) } }
+        val uid = if (configured == null) try { sftpFiles.homeUid() } catch (_: SftpException) { null } else null
+        return CoreSocketPaths.candidates(homeDir, uid, configured).map { path ->
+            StreamOpener { open(path, configured != null) }
+        }
     }
 
     /** SFTP on one lazily opened channel; JSch channels are not thread-safe, hence the lock. */
@@ -132,7 +134,7 @@ class SshSession private constructor(
 
     override fun open(): SocketStream = open(socketPath)
 
-    private fun open(path: String): SocketStream {
+    private fun open(path: String, configured: Boolean = false): SocketStream {
         require(path.startsWith('/') && '\u0000' !in path) { "Socket path must be absolute" }
         val channel = session.openChannel("direct-streamlocal@openssh.com") as ChannelDirectStreamLocal
         channel.socketPath = path
@@ -146,7 +148,7 @@ class SshSession private constructor(
             throw when (reason) {
                 1 -> ForwardDenied(path, e)
                 // OpenSSH also sends CONNECT_FAILED for a policy-denied streamlocal request.
-                2 -> if (sftpFiles.size(path) == null) SocketUnavailable(path, e)
+                2 -> if (sftpFiles.size(path) == null) SocketUnavailable(path, e, configured)
                     else ForwardDenied(path, e, confirmed = false)
                 else -> e
             }
