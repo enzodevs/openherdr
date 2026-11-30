@@ -55,6 +55,16 @@ class CoreBackendTest {
         assertEquals("node", snapshot.shellTargets.getValue(tree.last().tabs.single().tab.id).machine)
     }
 
+    @Test fun malformedMachineLayoutKeepsItsTerminalsUnplaced() {
+        val remote = terminals.map { JsonObject(it + ("address" to JsonPrimitive("node/" + it.string("address")))) }
+        val broken = buildJsonObject { put("spaces", JsonArray(doc.objects("spaces") + buildJsonObject { put("id", "bad"); put("tabs", JsonArray(listOf(JsonNull))) })) }
+        val snapshot = CoreTopology().join(terminals + remote, mapOf(null to doc, "node" to broken))
+        assertEquals(listOf("t1"), snapshot.panes.filter { it.workspaceId != "unplaced" }.map { it.id })
+        assertEquals(setOf("t2", "node/t1", "node/t2"), snapshot.panes.filter { it.workspaceId == "unplaced" }.map { it.id }.toSet())
+        assertEquals(1, snapshot.shellTargets.size)
+        assertTrue(snapshot.warnings.single().contains("node"))
+    }
+
     @Test fun sharedTurnAndLocalFallbackProduceDesktopAlerts() {
         val fixture = terminals.last()
         val projection = CoreTopology()

@@ -140,7 +140,7 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
     suspend fun layout(machine: String?) = call("doc.get", buildJsonObject {
         put("name", "herdr-app")
         machine?.let { put("on", it) }
-    }).getValue("value") as? JsonObject
+    }).getValue("value").takeUnless { it == JsonNull }?.jsonObject
 
     suspend fun read(address: String, lines: Int): PaneRead {
         val r = call("terminal.read", terminal(address) { put("lines", lines.coerceAtLeast(0)) })

@@ -2,6 +2,9 @@ package dev.cambraia.openherdr.data
 
 import dev.cambraia.openherdr.protocol.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -49,7 +52,7 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
                 null
             }
         }
-        return topology.join(list.objects("terminals"), docs).copy(warnings = warnings)
+        return topology.join(list.objects("terminals"), docs, warnings)
     }
     override fun events(agents: Set<String>) = client.events()
     override suspend fun read(address: String, lines: Int) = client.read(address, lines)
@@ -84,36 +87,58 @@ internal class CoreTopology {
     private data class Attention(val word: String?, val turn: Long, val unseen: Boolean)
     private val previous = mutableMapOf<String, Attention>()
 
-    fun join(records: List<JsonObject>, documents: Map<String?, JsonObject?>): Snapshot {
+    private class Layout {
         val spaces = mutableListOf<Workspace>()
         val tabs = mutableListOf<TabInfo>()
         val targets = mutableMapOf<String, ShellTarget>()
         val places = mutableMapOf<String, Place>()
-        for ((machine, document) in documents) {
-            for (space in document?.objects("spaces").orEmpty()) {
-                val spaceId = space.string("id") ?: continue
-                val key = "${escapeId(machine.orEmpty())}/${escapeId(spaceId)}"
-                val name = space.string("name")?.ifBlank { null }
-                    ?: space.string("folder")?.substringAfterLast('/')?.ifBlank { null }
-                    ?: spaceId
-                spaces += Workspace(key, spaces.size + 1, listOfNotNull(machine, name).joinToString(" / "))
-                for ((index, tab) in space.objects("tabs").withIndex()) {
-                    val tabId = tab.string("id") ?: continue
-                    val tabKey = "$key/${escapeId(tabId)}"
-                    tabs += TabInfo(tabKey, key, index + 1, tab.string("name").orEmpty())
-                    targets[tabKey] = ShellTarget(machine, spaceId, tabId)
-                    fun visit(node: JsonObject) {
-                        val terminal = (node["content"] as? JsonObject)?.string("terminal")
-                        if (terminal != null) {
-                            val address = machine?.let { "$it/$terminal" } ?: terminal
-                            places.putIfAbsent(address, Place(key, tabKey, node.string("title")))
-                        }
-                        node.objects("children").forEach(::visit)
-                        node.objects("floating").forEach(::visit)
+    }
+
+    private fun decodeLayout(machine: String?, document: JsonObject, offset: Int) = Layout().apply {
+        for (space in document.getValue("spaces").jsonArray.map { it.jsonObject }) {
+            val spaceId = requireNotNull(space.string("id")) { "Missing space ID" }
+            val key = "${escapeId(machine.orEmpty())}/${escapeId(spaceId)}"
+            val name = space.string("name")?.ifBlank { null }
+                ?: space.string("folder")?.substringAfterLast('/')?.ifBlank { null }
+                ?: spaceId
+            spaces += Workspace(key, offset + spaces.size + 1, listOfNotNull(machine, name).joinToString(" / "))
+            for ((index, tab) in space.getValue("tabs").jsonArray.map { it.jsonObject }.withIndex()) {
+                val tabId = requireNotNull(tab.string("id")) { "Missing tab ID" }
+                val tabKey = "$key/${escapeId(tabId)}"
+                tabs += TabInfo(tabKey, key, index + 1, tab.string("name").orEmpty())
+                targets[tabKey] = ShellTarget(machine, spaceId, tabId)
+                fun visit(node: JsonObject) {
+                    val terminal = (node["content"] as? JsonObject)?.string("terminal")
+                    if (terminal != null) {
+                        val address = machine?.let { "$it/$terminal" } ?: terminal
+                        places.putIfAbsent(address, Place(key, tabKey, node.string("title")))
                     }
-                    (tab["root"] as? JsonObject)?.let(::visit)
+                    node["children"]?.jsonArray?.forEach { visit(it.jsonObject) }
+                    node["floating"]?.jsonArray?.forEach { visit(it.jsonObject) }
                 }
+                tab["root"]?.takeUnless { it == JsonNull }?.jsonObject?.let(::visit)
             }
+        }
+    }
+
+    fun join(records: List<JsonObject>, documents: Map<String?, JsonObject?>, issues: List<String> = emptyList()): Snapshot {
+        val warnings = issues.toMutableList()
+        val spaces = mutableListOf<Workspace>()
+        val tabs = mutableListOf<TabInfo>()
+        val targets = mutableMapOf<String, ShellTarget>()
+        val places = mutableMapOf<String, Place>()
+        for ((machine, doc) in documents) {
+            if (doc == null) continue
+            val layout = try {
+                decodeLayout(machine, doc, spaces.size)
+            } catch (e: Exception) {
+                warnings += "Layout on ${machine ?: "core"}: ${e.message}"
+                continue
+            }
+            spaces += layout.spaces
+            tabs += layout.tabs
+            targets += layout.targets
+            places += layout.places
         }
         val panes = mutableListOf<Pane>()
         val agents = mutableListOf<Agent>()
@@ -161,7 +186,7 @@ internal class CoreTopology {
             spaces += Workspace("unplaced", spaces.size + 1, "Unplaced terminals")
             tabs += TabInfo("unplaced", "unplaced", 1, "Terminals")
         }
-        return Snapshot(agents, spaces, tabs, panes, commands, shellTargets = targets, turns = turns)
+        return Snapshot(agents, spaces, tabs, panes, commands, shellTargets = targets, turns = turns, warnings = warnings)
     }
 
     private fun status(address: String, word: String?, turn: Long, seen: Long?): AgentStatus {
