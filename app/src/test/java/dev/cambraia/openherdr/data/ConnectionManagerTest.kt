@@ -287,6 +287,32 @@ class ConnectionManagerTest {
     }
 
     @Test
+    fun missingTuiReturnsOnNormalPollOnSameSshLink() {
+        val source = FakeHerdr().link()
+        val absent = java.util.concurrent.atomic.AtomicBoolean()
+        val probes = AtomicInteger()
+        val connections = AtomicInteger()
+        val link = object : HerdrLink by source {
+            override fun open(): SocketStream {
+                if (absent.get()) {
+                    probes.incrementAndGet()
+                    throw SocketUnavailable("/fixture/tui", java.io.IOException())
+                }
+                return source.open()
+            }
+        }
+        val m = ConnectionManager(scope, { connections.incrementAndGet(); link }, MemoryPinStore(), { _, _ -> }, pollMillis = 40)
+        m.connect(profile)
+        waitFor("TUI listed", { m.snapshot.value }) { it.loaded }
+        absent.set(true)
+        waitFor("multiple absent probes", { probes.get() }) { it >= 4 }
+        assertEquals(40L, m.absenceDelay(BackendKind.Tui, 6))
+        absent.set(false)
+        waitFor("same TUI online", { m.snapshot.value }) { it.backends.isNotEmpty() }
+        assertEquals(1, connections.get())
+    }
+
+    @Test
     fun absentCoreReusesDiscoveryAndLeavesRevisionStable() {
         val tui = FakeHerdr().link()
         val metadata = AtomicInteger()
@@ -306,7 +332,7 @@ class ConnectionManagerTest {
         waitFor("three probes", { probes.get() }) { it >= 3 }
         assertEquals(1, metadata.get())
         assertEquals(snapshot.revision, m.snapshot.value.revision)
-        assertEquals(listOf(60L, 120L, 240L), (1..3).map(m::absenceBackoff))
+        assertEquals(listOf(60L, 120L, 240L), (1..3).map { m.absenceDelay(BackendKind.Core, it) })
     }
 
     @Test

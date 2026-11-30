@@ -366,7 +366,7 @@ class ConnectionManager(
                     val backend = discover(kind, profile, link) { coreOpeners }
                     if (backend == null) {
                         publish(kind, null, null)
-                        delay(absenceBackoff(++attempt))
+                        delay(absenceDelay(kind, ++attempt))
                         continue
                     }
                     val current = Active(backend, link)
@@ -386,7 +386,7 @@ class ConnectionManager(
                     throw e
                 } catch (e: Exception) {
                     publish(kind, null, if (e is SocketUnavailable && !e.configured) null else "${kind.title}: ${e.message}")
-                    delay(if (e is SocketUnavailable) absenceBackoff(++attempt) else backoff(++attempt))
+                    delay(if (e is SocketUnavailable) absenceDelay(kind, ++attempt) else backoff(++attempt))
                 }
             }
         }
@@ -425,7 +425,8 @@ class ConnectionManager(
         }
     }
 
-    internal fun absenceBackoff(attempt: Int): Long = (pollMillis shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(600_000)
+    internal fun absenceDelay(kind: BackendKind, attempt: Int): Long =
+        if (kind == BackendKind.Tui) pollMillis.coerceAtMost(30_000) else (pollMillis shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(600_000)
 
     private fun backoff(attempt: Int): Long = (1_000L shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(30_000)
 }
