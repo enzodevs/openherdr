@@ -433,7 +433,7 @@ fun AgentScreen(
                     label = "mode",
                 ) { chatMode ->
                     if (chatMode) {
-                        ChatView(chat, answered, onAnswer = ::answer, onOpenTerminal = { mode = 1 }, sent = sent, working = agent?.status == AgentStatus.Working) {
+                        ChatView(chat, answered, online, onAnswer = ::answer, onOpenTerminal = { mode = 1 }, sent = sent, working = agent?.status == AgentStatus.Working) {
                             if (showChat) Acknowledge(it)
                         }
                     } else {
@@ -448,6 +448,7 @@ fun AgentScreen(
                 exit = shrinkVertically() + fadeOut(),
             ) {
                 PromptBanner(
+                    online = online,
                     excerpt = if (showChat) output.lines().filter { it.isNotBlank() }.takeLast(10).joinToString("\n") else null,
                     onKeys = { keys -> act { sendKeys(paneId, keys) } },
                 )
@@ -566,6 +567,7 @@ private fun PaneHeader(
 private fun ChatView(
     state: ChatState,
     answered: Set<String>,
+    online: Boolean,
     onAnswer: (ChatItem.Question, Int) -> Unit,
     onOpenTerminal: () -> Unit,
     sent: Int,
@@ -626,7 +628,7 @@ private fun ChatView(
                             is ChatItem.Tool -> ToolCard(item)
                             is ChatItem.Question -> QuestionCard(
                                 item,
-                                sending = item.key in answered,
+                                sending = item.key in answered, online = online,
                                 onChoose = { onAnswer(item, it) },
                                 onOpenTerminal = onOpenTerminal,
                             )
@@ -800,7 +802,7 @@ private fun ToolCard(tool: ChatItem.Tool) {
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun QuestionCard(item: ChatItem.Question, sending: Boolean, onChoose: (Int) -> Unit, onOpenTerminal: () -> Unit) {
+private fun QuestionCard(item: ChatItem.Question, sending: Boolean, online: Boolean, onChoose: (Int) -> Unit, onOpenTerminal: () -> Unit) {
     val pending = !item.finished
     Panel(
         Modifier.fillMaxWidth().animateContentSize().semantics { if (pending) liveRegion = LiveRegionMode.Polite },
@@ -834,7 +836,7 @@ private fun QuestionCard(item: ChatItem.Question, sending: Boolean, onChoose: (I
                             OptionRow(
                                 number = index + 1,
                                 option = option,
-                                enabled = item.simple && !sending,
+                                enabled = online && item.simple && !sending,
                                 onClick = { onChoose(index) },
                             )
                         }
@@ -902,7 +904,7 @@ private fun TerminalView(output: String, ansi: Boolean, presented: @Composable (
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun PromptBanner(excerpt: String?, onKeys: (List<String>) -> Unit) {
+private fun PromptBanner(online: Boolean, excerpt: String?, onKeys: (List<String>) -> Unit) {
     Panel(
         Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp).semantics { liveRegion = LiveRegionMode.Polite },
         color = MaterialTheme.colorScheme.errorContainer,
@@ -920,9 +922,9 @@ private fun PromptBanner(excerpt: String?, onKeys: (List<String>) -> Unit) {
                 ) { TerminalText(excerpt) }
             }
             Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onKeys(listOf("y")) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text("y") }
-                FilledTonalButton(onClick = { onKeys(listOf("n")) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text("n") }
-                OutlinedButton(onClick = { onKeys(listOf("enter")) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text("Enter") }
+                Button(enabled = online, onClick = { onKeys(listOf("y")) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text("y") }
+                FilledTonalButton(enabled = online, onClick = { onKeys(listOf("n")) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text("n") }
+                OutlinedButton(enabled = online, onClick = { onKeys(listOf("enter")) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) { Text("Enter") }
             }
         }
     }
@@ -980,8 +982,8 @@ private fun Composer(
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(top = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                QuickKeys.forEach { (label, keys) -> KeyButton(label) { onKeys(keys) } }
-                KeyButton("Ctrl+C", danger = true, onClick = onInterrupt)
+                QuickKeys.forEach { (label, keys) -> KeyButton(label, enabled = online) { onKeys(keys) } }
+                KeyButton("Ctrl+C", enabled = online, danger = true, onClick = onInterrupt)
             }
         }
         AnimatedVisibility(!online, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
@@ -1190,8 +1192,9 @@ private fun DiscardTakeDialog(seconds: Int, onDiscard: () -> Unit, onDismiss: ()
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun KeyButton(label: String, danger: Boolean = false, onClick: () -> Unit) {
+private fun KeyButton(label: String, enabled: Boolean, danger: Boolean = false, onClick: () -> Unit) {
     FilledTonalButton(
+        enabled = enabled,
         onClick = onClick,
         shapes = ButtonDefaults.shapes(),
         colors = if (danger) {
