@@ -20,6 +20,7 @@ class OpenHerdrApp : Application() {
     val deviceKey by lazy { DeviceKey() }
     val notifier by lazy { Notifier(this) }
     val drafts by lazy { Drafts(getSharedPreferences("drafts", MODE_PRIVATE)) }
+    val createDefaults by lazy { dev.cambraia.openherdr.data.CreateDefaults(getSharedPreferences("create-destinations", MODE_PRIVATE)) }
     val dictation by lazy { Dictation(this, scope).also { it.onText = drafts::append } }
 
     val connections by lazy {

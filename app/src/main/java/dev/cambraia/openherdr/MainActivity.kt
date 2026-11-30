@@ -141,6 +141,8 @@ private fun ScreenContent(
                     onDeviceKey = { nav.push(Screen.DeviceKey) },
                     onTrust = { app.connections.trust(it) },
                     onDisconnect = { app.disconnect() },
+                    rememberedDestination = { connection.activeProfile?.id?.let { app.createDefaults[it] } },
+                    onDestinationUsed = { kind -> connection.activeProfile?.id?.let { app.createDefaults[it] = kind } },
                     listState = nav.treeScroll,
                     collapsed = nav.collapsed,
                 )

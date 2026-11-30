@@ -50,7 +50,20 @@ import dev.cambraia.openherdr.data.PaneNode
 import dev.cambraia.openherdr.data.TabNode
 import dev.cambraia.openherdr.data.Topology
 import dev.cambraia.openherdr.data.WorkspaceNode
+import dev.cambraia.openherdr.data.BackendId
+import dev.cambraia.openherdr.data.BackendKind
+import dev.cambraia.openherdr.protocol.Agent
 import dev.cambraia.openherdr.protocol.AgentStatus
+import dev.cambraia.openherdr.protocol.CreationUncertain
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -225,6 +238,7 @@ private fun ActionDialog(
     enabled: Boolean = true,
     onConfirm: suspend () -> Unit,
     onDismiss: () -> Unit,
+    describe: (Exception) -> String = { it.message ?: "Request failed" },
     content: @Composable () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -234,9 +248,12 @@ private fun ActionDialog(
         onDismissRequest = { if (!pending) onDismiss() },
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 content()
-                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Graphite.needsYou) }
+                error?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = Graphite.needsYou,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
             }
         },
         confirmButton = {
@@ -252,7 +269,7 @@ private fun ActionDialog(
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            error = e.message ?: "Request failed"
+                            error = describe(e)
                         } finally {
                             pending = false
                         }
@@ -265,13 +282,22 @@ private fun ActionDialog(
 }
 
 @Composable
-private fun Field(value: String, onValue: (String) -> Unit, label: String, placeholder: String? = null, mono: Boolean = false, last: Boolean = false) {
+private fun Field(
+    value: String,
+    onValue: (String) -> Unit,
+    label: String,
+    placeholder: String? = null,
+    mono: Boolean = false,
+    last: Boolean = false,
+    enabled: Boolean = true,
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onValue,
         label = { Text(label) },
         placeholder = placeholder?.let { { Text(it) } },
         singleLine = true,
+        enabled = enabled,
         textStyle = if (mono) MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono) else MaterialTheme.typography.bodyMedium,
         keyboardOptions = KeyboardOptions(
             capitalization = if (mono) KeyboardCapitalization.None else KeyboardCapitalization.Sentences,
@@ -291,46 +317,123 @@ fun RenameDialog(title: String, initial: String, allowEmpty: Boolean = false, on
     }
 }
 
-/** New workspace (with a directory) or new tab; both can start a command right away. */
-@Composable
-fun NewShellDialog(tab: String, onCreate: suspend (String?) -> Unit, onDismiss: () -> Unit) {
-    var command by remember { mutableStateOf("") }
-    var checking by remember { mutableStateOf(false) }
-    ActionDialog("New shell in $tab", if (checking) "Check live terminals" else "Create", onConfirm = {
-        try {
-            onCreate(command.trim().ifEmpty { null })
-        } catch (e: dev.cambraia.openherdr.protocol.CreationUncertain) {
-            checking = true
-            throw e
-        } catch (e: Exception) {
-            checking = false
-            throw e
-        }
-    }, onDismiss = onDismiss) {
-        Field(command, { command = it }, "Run command", placeholder = "Optional, e.g. codex", mono = true, last = true)
-    }
+/** What a create lands in, said the way the PC shows it. */
+private fun BackendKind.landing(): String = when (this) {
+    BackendKind.Tui -> "Created in the background; the PC keeps its current focus."
+    BackendKind.Core -> "Added to Herdr desktop on the PC."
 }
 
+private fun BackendKind.product(): String = when (this) {
+    BackendKind.Tui -> "herdr"
+    BackendKind.Core -> "Herdr desktop"
+}
+
+/**
+ * Agents seen on this server, most used first, as one-tap start commands. herdr reports the
+ * integration's id ("claude", "codex", "pi"), which is also the command that starts it.
+ */
+fun startCommandSuggestions(agents: List<Agent>, limit: Int = 4): List<String> =
+    agents.mapNotNull { it.agent?.trim() }
+        .filter { CommandWord.matches(it) }
+        .groupingBy { it }.eachCount().entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+        .take(limit).map { it.key }
+
+private val CommandWord = Regex("^[a-z][a-z0-9._-]{0,31}$")
+
+/**
+ * Every create: an optional name, directory and start command. [destinations] lists where the new
+ * group can go; with more than one, a segmented choice opens on [initial]. Tabs, panes and shells
+ * pass their parent's backend alone and get no choice.
+ *
+ * Herdr desktop may answer that a create is uncertain: the terminal may exist. The fields then
+ * lock, because the next press checks that same request instead of sending a new one.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreateDialog(
     title: String,
-    withCwd: Boolean,
+    destinations: List<BackendId>,
     home: String?,
-    onCreate: suspend (label: String?, cwd: String?, command: String?) -> Unit,
+    withLabel: Boolean = true,
+    withCwd: Boolean = false,
+    initial: BackendKind? = null,
+    suggestions: List<String> = emptyList(),
+    onCreate: suspend (backend: BackendId, label: String?, cwd: String?, command: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var label by remember { mutableStateOf("") }
     var cwd by remember { mutableStateOf("") }
     var command by remember { mutableStateOf("") }
+    var kind by remember { mutableStateOf(initial ?: destinations.firstOrNull()?.kind) }
+    var uncertain by remember { mutableStateOf(false) }
+    // Resolved on every pass: a backend that reconnected keeps its kind but may change instance.
+    val target = destinations.firstOrNull { it.kind == kind } ?: destinations.firstOrNull()
+    val editable = !uncertain
     ActionDialog(
-        title, "Create",
-        onConfirm = { onCreate(label.trim().ifEmpty { null }, if (withCwd) expandHome(cwd.trim(), home) else null, command.trim().ifEmpty { null }) },
+        title, if (uncertain) "Check again" else "Create",
+        enabled = target != null,
+        onConfirm = {
+            val backend = target ?: throw java.io.IOException("Not connected")
+            try {
+                onCreate(
+                    backend,
+                    label.trim().ifEmpty { null }.takeIf { withLabel },
+                    if (withCwd) expandHome(cwd.trim(), home) else null,
+                    command.trim().ifEmpty { null },
+                )
+            } catch (e: CreationUncertain) {
+                uncertain = true
+                throw e
+            } catch (e: Exception) {
+                uncertain = false
+                throw e
+            }
+        },
         onDismiss = onDismiss,
+        describe = { e ->
+            if (e is CreationUncertain) "${target?.kind?.product() ?: "herdr"} did not confirm. It may have created this already, " +
+                "so check again before creating another."
+            else e.message ?: "Request failed"
+        },
     ) {
-        Field(label, { label = it }, "Name", placeholder = "Optional")
-        if (withCwd) Field(cwd, { cwd = it }, "Directory", placeholder = "~", mono = true)
-        Field(command, { command = it }, "Run command", placeholder = "Optional, e.g. npm run dev", mono = true, last = true)
-        Text("Created in the background; the PC keeps its current focus.", style = MaterialTheme.typography.bodySmall, color = Graphite.muted)
+        if (destinations.size > 1) {
+            Text("Open in", style = MaterialTheme.typography.labelLarge, color = Graphite.muted)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                destinations.forEachIndexed { index, option ->
+                    SegmentedButton(
+                        selected = option == target,
+                        onClick = { kind = option.kind },
+                        enabled = editable,
+                        shape = SegmentedButtonDefaults.itemShape(index, destinations.size),
+                        colors = SegmentedButtonDefaults.colors(
+                            activeContainerColor = Graphite.highest,
+                            activeContentColor = Graphite.text,
+                            inactiveContainerColor = Color.Transparent,
+                            inactiveContentColor = Graphite.muted,
+                        ),
+                    ) { Text(option.kind.title) }
+                }
+            }
+        }
+        if (withLabel) Field(label, { label = it }, "Name", placeholder = "Optional", enabled = editable)
+        if (withCwd) Field(cwd, { cwd = it }, "Directory", placeholder = "~", mono = true, enabled = editable)
+        Field(command, { command = it }, "Start command", placeholder = "Optional, e.g. claude", mono = true, last = true, enabled = editable)
+        if (suggestions.isNotEmpty()) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                suggestions.forEach { word ->
+                    val chosen = command.trim() == word
+                    FilterChip(
+                        selected = chosen,
+                        onClick = { command = if (chosen) "" else word },
+                        enabled = editable,
+                        label = { Text(word, fontFamily = Mono) },
+                    )
+                }
+            }
+        }
+        target?.let { Text(it.kind.landing(), style = MaterialTheme.typography.bodySmall, color = Graphite.muted) }
+            ?: Text("Not connected. Wait for the server to come back.", style = MaterialTheme.typography.bodySmall, color = Graphite.muted)
     }
 }
 

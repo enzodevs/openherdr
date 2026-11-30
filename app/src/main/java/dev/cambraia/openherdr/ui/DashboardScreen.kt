@@ -45,6 +45,8 @@ import dev.cambraia.openherdr.data.WorkspaceNode
 import dev.cambraia.openherdr.data.GroupClosePlan
 import dev.cambraia.openherdr.data.CreateObject
 import dev.cambraia.openherdr.data.BackendId
+import dev.cambraia.openherdr.data.BackendKind
+import dev.cambraia.openherdr.data.CreateDefaults
 import dev.cambraia.openherdr.data.Connection
 import dev.cambraia.openherdr.data.ServerProfile
 import dev.cambraia.openherdr.data.Snapshot
@@ -65,7 +67,7 @@ interface TreeActions {
 }
 
 private sealed interface TreeDialog {
-    data class NewWorkspace(val backend: BackendId) : TreeDialog
+    data object NewWorkspace : TreeDialog
     data class NewShell(val tab: TabNode) : TreeDialog
     data class NewTab(val ws: WorkspaceNode) : TreeDialog
     data class NewPane(val tab: TabNode, val direction: String) : TreeDialog
@@ -91,12 +93,20 @@ fun AgentsTab(
     onDeviceKey: () -> Unit,
     onTrust: (Connection.NeedsTrust) -> Unit,
     onDisconnect: () -> Unit,
+    /** The destination last used for a new workspace on this server, when it has one. */
+    rememberedDestination: () -> BackendKind? = { null },
+    onDestinationUsed: (BackendKind) -> Unit = {},
     listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
     collapsed: MutableList<String> = remember { mutableStateListOf() },
 ) {
     val profile = connection.activeProfile
-    val destination = snapshot.createDestinations(CreateObject.Workspace).firstOrNull()
-    val createWorkspace = destination != null
+    val live = connection is Connection.Connected
+    // Actions need the backend now, not its cached rows from before a reconnect.
+    fun online(backend: BackendId) = live && backend in snapshot.backends
+    val destinations = if (live) snapshot.createDestinations(CreateObject.Workspace) else emptyList()
+    val createWorkspace = destinations.isNotEmpty()
+    // The origin hint only tells rows apart while more than one backend is on the board.
+    val mixed = (snapshot.backends.map { it.kind } + snapshot.workspaces.map { BackendId.parse(it.id, "space").first.kind }).toSet().size > 1
     var dialog by remember(snapshot.tuiConnection, createWorkspace) { mutableStateOf<TreeDialog?>(null) }
     LazyColumn(
         state = listState,
@@ -110,8 +120,8 @@ fun AgentsTab(
                 subtitle = connection.summary(),
                 inset = 8.dp,
             ) {
-                if (connection is Connection.Connected && snapshot.loaded && createWorkspace) {
-                    FilledTonalIconButton(onClick = { dialog = TreeDialog.NewWorkspace(destination) }, shapes = IconButtonDefaults.shapes()) {
+                if (snapshot.loaded && createWorkspace) {
+                    FilledTonalIconButton(onClick = { dialog = TreeDialog.NewWorkspace }, shapes = IconButtonDefaults.shapes()) {
                         Icon(Icons.Default.Add, contentDescription = "New workspace")
                     }
                 }
@@ -123,7 +133,12 @@ fun AgentsTab(
             }
         }
         if (snapshot.loaded && snapshot.warnings.isNotEmpty()) item(key = "backend-warning") {
-            Text(snapshot.warnings.joinToString("\n"), color = Graphite.muted)
+            Panel(Modifier.fillMaxWidth().animateItem()) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Part of this server could not be read", style = MaterialTheme.typography.titleSmall)
+                    snapshot.warnings.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = Graphite.muted) }
+                }
+            }
         }
         when {
             profile == null && profiles.isEmpty() -> item(key = "first-run") {
@@ -172,9 +187,9 @@ fun AgentsTab(
                 EmptyState(
                     shape = MaterialShapes.Flower.toShape(),
                     title = "No workspaces yet",
-                    body = if (createWorkspace) "Create one here or in herdr." else "Start a terminal in herdr-core to see it here.",
+                    body = emptyBody(live, snapshot.backends.map { it.kind }.toSet(), createWorkspace),
                     modifier = Modifier.padding(top = 32.dp),
-                ) { if (createWorkspace) Button(onClick = { dialog = TreeDialog.NewWorkspace(destination) }) { Text("New workspace") } }
+                ) { if (createWorkspace) Button(onClick = { dialog = TreeDialog.NewWorkspace }) { Text("New workspace") } }
             }
             else -> {
                 val tree = Topology.build(snapshot)
@@ -183,20 +198,20 @@ fun AgentsTab(
                 if (waiting.isNotEmpty()) {
                     item(key = "needs") { SectionLabel("Needs you", trailing = "${waiting.size}", modifier = Modifier.animateItem()) }
                     items(waiting, key = { "needs-${it.id}" }) { node ->
-                        PaneCard(node, snapshot.home, Modifier.animateItem(), offline = BackendId.parse(node.id, "pane").first !in snapshot.backends) { onOpenPane(node.id) }
+                        PaneCard(node, snapshot.home, Modifier.animateItem(), offline = !online(BackendId.parse(node.id, "pane").first)) { onOpenPane(node.id) }
                     }
                 }
                 tree.forEach { ws ->
                     val backend = BackendId.parse(ws.workspace.id, "space").first
                     val kind = backend.kind
-                    val online = backend in snapshot.backends
+                    val online = online(backend)
                     item(key = "ws-${ws.workspace.id}") {
                         WorkspaceHeader(
                             ws,
                             Modifier.animateItem(),
                             collapsed = ws.workspace.id in collapsed,
                             onToggle = { if (!collapsed.remove(ws.workspace.id)) collapsed.add(ws.workspace.id) },
-                            origin = if (!online) "${kind.title} · Offline" else kind.title.takeIf { snapshot.backends.size > 1 },
+                            origin = listOfNotNull(kind.title.takeIf { mixed }, "Offline".takeIf { !online }).joinToString(" · ").ifEmpty { null },
                             actions = if (!online) emptyList() else listOfNotNull(
                                 MenuAction("New tab") { dialog = TreeDialog.NewTab(ws) }.takeIf { kind.managesLayout || ws.workspace.id in snapshot.spaceTargets },
                                 MenuAction("Rename workspace") { dialog = TreeDialog.RenameWorkspace(ws) }.takeIf { kind.managesLayout },
@@ -231,26 +246,41 @@ fun AgentsTab(
         }
     }
 
+    val suggestions = remember(snapshot.agents) { startCommandSuggestions(snapshot.agents) }
+    // Tabs, panes and shells inherit their parent's backend; empty while it is offline.
+    fun parentBackend(key: String, type: String) = listOf(BackendId.parse(key, type).first).filter(::online)
     when (val d = dialog) {
         null -> Unit
         is TreeDialog.NewWorkspace -> CreateDialog(
-            "New workspace", withCwd = true, home = snapshot.home,
-            onCreate = { label, cwd, command -> onOpenPane(actions.createWorkspace(d.backend, label, cwd, command)) },
+            "New workspace", destinations, snapshot.home, withCwd = true,
+            initial = remember(d) { CreateDefaults.pick(destinations, rememberedDestination())?.kind },
+            suggestions = suggestions,
+            onCreate = { backend, label, cwd, command ->
+                val pane = actions.createWorkspace(backend, label, cwd, command)
+                onDestinationUsed(backend.kind)
+                onOpenPane(pane)
+            },
             onDismiss = { dialog = null },
         )
-        is TreeDialog.NewShell -> if (d.tab.tab.id !in snapshot.shellTargets || BackendId.parse(d.tab.tab.id, "tab").first !in snapshot.backends) {
-            androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
-        } else NewShellDialog(d.tab.title, { command -> onOpenPane(actions.createShell(BackendId.parse(d.tab.tab.id, "tab").first, d.tab.tab.id, command)) }, { dialog = null })
+        is TreeDialog.NewShell -> {
+            val backend = BackendId.parse(d.tab.tab.id, "tab").first
+            if (d.tab.tab.id !in snapshot.shellTargets || !online(backend)) androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
+            else CreateDialog(
+                "New shell in ${d.tab.title}", listOf(backend), snapshot.home, withLabel = false, suggestions = suggestions,
+                onCreate = { b, _, _, command -> onOpenPane(actions.createShell(b, d.tab.tab.id, command)) },
+                onDismiss = { dialog = null },
+            )
+        }
         is TreeDialog.NewTab -> CreateDialog(
-            "New tab in ${d.ws.title}", withCwd = false, home = snapshot.home,
-            onCreate = { label, _, command -> onOpenPane(actions.createTab(BackendId.parse(d.ws.workspace.id, "space").first, d.ws.workspace.id, label, command)) },
+            "New tab in ${d.ws.title}", parentBackend(d.ws.workspace.id, "space"), snapshot.home, suggestions = suggestions,
+            onCreate = { b, label, _, command -> onOpenPane(actions.createTab(b, d.ws.workspace.id, label, command)) },
             onDismiss = { dialog = null },
         )
         is TreeDialog.NewPane -> CreateDialog(
-            "New pane in ${d.tab.title}", withCwd = false, home = snapshot.home,
-            onCreate = { label, _, command ->
+            "New pane in ${d.tab.title}", parentBackend(d.tab.tab.id, "tab"), snapshot.home, suggestions = suggestions,
+            onCreate = { b, label, _, command ->
                 val beside = d.tab.panes.last()
-                onOpenPane(actions.createPane(BackendId.parse(beside.id, "pane").first, beside.id, d.direction, beside.cwd, label, command))
+                onOpenPane(actions.createPane(b, beside.id, d.direction, beside.cwd, label, command))
             },
             onDismiss = { dialog = null },
         )
@@ -369,6 +399,16 @@ fun serverInitials(name: String): String {
         words.isNotEmpty() -> words[0].take(2)
         else -> "?"
     }.uppercase()
+}
+
+/** Why the board is empty and what can fill it, per backend that is connected. */
+fun emptyBody(live: Boolean, kinds: Set<BackendKind>, canCreate: Boolean): String = when {
+    !live -> "Reconnecting. Workspaces appear when the server is back."
+    canCreate && BackendKind.Core in kinds && BackendKind.Tui in kinds -> "Create one here, in herdr or in Herdr desktop."
+    canCreate && BackendKind.Core in kinds -> "Create one here or in Herdr desktop."
+    canCreate -> "Create one here or in herdr."
+    BackendKind.Core in kinds -> "Start a terminal in Herdr desktop to see it here."
+    else -> "Start herdr on this server to see it here."
 }
 
 fun Connection.summary(): String = when (this) {
