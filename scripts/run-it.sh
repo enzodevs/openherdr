@@ -13,6 +13,12 @@ if [ "${1:-}" != --isolated ]; then
     exec ./gradlew :app:testDebugUnitTest --tests 'dev.cambraia.openherdr.it.*' --rerun-tasks "$@"
 fi
 shift
+desktop=false
+if [ "${1:-}" = --desktop ]; then
+    shift
+    command -v xvfb-run >/dev/null && command -v herdr-app >/dev/null && command -v dbus-run-session >/dev/null || exit 2
+    desktop=true
+fi
 umask 077
 scratch=$(mktemp -d /tmp/oh-it-XXXXXX)
 export OPENHERDR_IT_DIR="$scratch"
@@ -30,8 +36,12 @@ isolated() {
 }
 tui() { isolated "$tui_bin" --session "$OPENHERDR_IT_HERDR_SESSION" "$@"; }
 
-sshd_pid='' core_pid='' tui_pid=''
+sshd_pid='' core_pid='' tui_pid='' desktop_pid=''
 cleanup() {
+    if [ -n "$desktop_pid" ]; then
+        kill -TERM "-$desktop_pid" 2>/dev/null || :
+        wait "$desktop_pid" 2>/dev/null || :
+    fi
     if [ -n "$core_pid" ]; then
         isolated "$core_bin" server stop >/dev/null 2>&1 || kill "$core_pid" 2>/dev/null || :
         wait "$core_pid" 2>/dev/null || :
@@ -79,6 +89,20 @@ with socket.socket(socket.AF_UNIX) as stream:
 PY
 )
 export OPENHERDR_IT_CORE_ID
+if "$desktop"; then
+    export OPENHERDR_IT_APP_HOME="$scratch/desktop"
+    mkdir "$OPENHERDR_IT_APP_HOME" "$scratch/tmp"
+    printf '%s\n' '{"telemetry":false}' > "$OPENHERDR_IT_APP_HOME/settings.json"
+    # Own the window, its control socket, virtual display and desktop bus as one process group.
+    # The test opens the window only after it has verified the closed-desktop create.
+    # shellcheck disable=SC2016 # The child expands its isolated environment.
+    setsid env -i PATH="$PATH" HOME="$scratch/home" SHELL=/bin/sh USER="$(id -un)" TMPDIR="$scratch/tmp" \
+        XDG_RUNTIME_DIR="$scratch/run" XDG_STATE_HOME="$scratch/state" XDG_CONFIG_HOME="$scratch/home/.config" \
+        HC_SESSION=fixture HC_SOCKET="$OPENHERDR_IT_CORE_SOCKET" HERDR_APP_HOME="$OPENHERDR_IT_APP_HOME" \
+        HERDR_TELEMETRY=0 DO_NOT_TRACK=1 HERDR_RELEASES_URL=http://127.0.0.1:1 \
+        sh -c 'cd "$HOME" && while [ ! -e "$HERDR_APP_HOME/open-window" ]; do sleep 0.1; done
+               exec xvfb-run -a dbus-run-session -- herdr-app' >"$scratch/desktop.log" 2>&1 & desktop_pid=$!
+fi
 tui workspace create --cwd "$scratch/home" --label demo --no-focus >/dev/null
 tui pane run w1:p1 "$PWD/scripts/fake-agent.sh $OPENHERDR_IT_HERDR_SESSION" >/dev/null
 ./gradlew :app:testDebugUnitTest --tests 'dev.cambraia.openherdr.it.*' --rerun-tasks "$@"

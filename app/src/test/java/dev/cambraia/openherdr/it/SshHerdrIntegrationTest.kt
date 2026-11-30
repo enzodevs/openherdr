@@ -1,7 +1,7 @@
 package dev.cambraia.openherdr.it
 
 import dev.cambraia.openherdr.data.*
-import dev.cambraia.openherdr.protocol.CoreClient
+import dev.cambraia.openherdr.protocol.*
 import dev.cambraia.openherdr.protocol.AgentStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +19,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -170,12 +172,18 @@ class SshHerdrIntegrationTest {
         try {
             manager.connect(profile.copy(herdrSession = "absent"))
             val coreOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded && it.probed == BackendKind.entries.toSet() } }
+            assertEquals(coreOnly.backends.toList(), coreOnly.createDestinations(CreateObject.Workspace))
             assertEquals(expectedCore, coreOnly.backends.single().instance)
             assertTrue(coreOnly.warnings.isEmpty())
             manager.connect(profile.copy(coreSocketPath = File(stateDir,"absent.sock").absolutePath))
             val tuiOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded && it.probed == BackendKind.entries.toSet() } }
+            assertEquals(tuiOnly.backends.toList(), tuiOnly.createDestinations(CreateObject.Workspace))
             assertEquals(BackendKind.Tui, tuiOnly.backends.single().kind)
             assertTrue(tuiOnly.warnings.single().contains(File(stateDir, "absent.sock").absolutePath))
+            val tui = tuiOnly.createDestinations(CreateObject.Workspace).single()
+            val first = manager.createWorkspace(tui, "TUI fixture", System.getenv("OPENHERDR_IT_SFTP_HOME"), "printf 'tui-%s\\n' ready")
+            assertEquals(tui, BackendId.parse(first, "pane").first)
+            withTimeout(8_000) { while ("tui-ready" !in manager.read(first).text) delay(50) }
         } finally {
             manager.disconnect()
             scope.cancel()
@@ -243,8 +251,9 @@ class SshHerdrIntegrationTest {
             val core = snapshot.backends.single { it.kind == BackendKind.Core }
             assertEquals(expectedCore, core.instance)
             assertTrue(snapshot.agents.any { it.agent == "fake" })
-            val targetTab = snapshot.shellTargets.keys.single()
-            val pane = manager.createShell(core, targetTab)
+            val targetTab = snapshot.shellTargets.entries.single { it.value == ShellTarget(null, "sp1", "tb1") }.key
+            val pane = manager.createShell(core, targetTab, "printf 'shell-%s\\n' started")
+            withTimeout(8_000) { while ("shell-started" !in manager.read(pane).text) delay(50) }
             val (instance, address) = BackendId.parse(pane, "pane")
             assertEquals(core, instance)
             val observer = CoreClient(ssh.coreOpeners(scratchCore).single())
@@ -275,4 +284,124 @@ class SshHerdrIntegrationTest {
         }
     }
 
+    @Test fun createsNamedCoreGroupsAndRunsAgentInKeptShell() = runBlocking {
+        val expected = System.getenv("OPENHERDR_IT_CORE_ID")
+        assumeTrue("requires isolated core and TUI", expected != null)
+        val scratch = requireNotNull(stateDir)
+        val home = File(scratch, "home")
+        require(System.getenv("OPENHERDR_IT_SFTP_HOME") == home.path && herdrSession == "oh-it")
+        val appHome = System.getenv("OPENHERDR_IT_APP_HOME")?.let(::File)
+        require(appHome == null || appHome == File(scratch, "desktop"))
+        val agent = File(home, "report-agent.sh").apply {
+            writeText("#!/bin/sh\nprintf '\\033]7501;state=working:app=fixture\\007'\necho agent-ready\nread -r reply\necho agent-finished\n")
+        }
+        val pins = pinnedStore()
+        val identity = newIdentity(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val beforeSet = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>()
+        lateinit var observer: CoreClient
+        val manager = ConnectionManager(scope, { profile ->
+            val ssh = SshSession.connect(profile.target, identity, pins)
+            val opener = ssh.coreOpeners(scratchCore).single()
+            observer = CoreClient(opener)
+            object : HerdrLink by ssh {
+                override fun coreOpeners(explicit: String?): List<StreamOpener> {
+                    require(explicit == scratchCore)
+                    return listOf(StreamOpener {
+                        val stream = opener.open()
+                        object : SocketStream by stream {
+                            override val output = object : java.io.FilterOutputStream(stream.output) {
+                                override fun write(bytes: ByteArray, off: Int, len: Int) {
+                                    val rpc = Json.parseToJsonElement(bytes.decodeToString(off, off + len)).jsonObject
+                                    if (rpc.string("method") == "doc.set") beforeSet.getAndSet(null)?.invoke()
+                                    out.write(bytes, off, len)
+                                }
+                            }
+                        }
+                    })
+                }
+            }
+        }, pins, { _, _ -> })
+        fun desktop(vararg args: String): String {
+            val proc = ProcessBuilder(listOf("herdr-app") + args).apply {
+                directory(home)
+                environment().apply {
+                    clear()
+                    put("HOME", home.path)
+                    put("HERDR_APP_HOME", requireNotNull(appHome).path)
+                    put("HC_SOCKET", scratchCore)
+                    put("HC_SESSION", "fixture")
+                    put("XDG_RUNTIME_DIR", File(scratch, "run").path)
+                    put("XDG_STATE_HOME", File(scratch, "state").path)
+                    put("XDG_CONFIG_HOME", File(home, ".config").path)
+                    put("HERDR_TELEMETRY", "0")
+                }
+                redirectErrorStream(true)
+            }.start()
+            val text = proc.inputStream.bufferedReader().readText()
+            check(proc.waitFor() == 0) { text }
+            return text
+        }
+
+        try {
+            manager.connect(ServerProfile(name = "create", host = target.host, port = target.port, user = target.user,
+                herdrSession = herdrSession, coreSocketPath = scratchCore))
+            val snapshot = withTimeout(20_000) { manager.snapshot.first { it.backends.size == 2 } }
+            val core = snapshot.backends.single { it.kind == BackendKind.Core }
+            assertEquals(expected, observer.hello())
+            assertEquals(listOf(BackendKind.Tui, BackendKind.Core), snapshot.createDestinations(CreateObject.Workspace).map { it.kind })
+            val first = manager.createWorkspace(core, "Phone space", home.path, "sh ${agent.path}")
+            val raw = BackendId.parse(first, "pane").second
+            val placed = withTimeout(10_000) { manager.snapshot.first { s ->
+                val ws = s.workspaces.singleOrNull { it.label == "Phone space" }
+                ws != null && s.panes.any { it.id == first && it.workspaceId == ws.id }
+            } }
+            val workspace = placed.workspaces.single { it.label == "Phone space" }.id
+            val target = placed.spaceTargets.getValue(workspace)
+            val shell = observer.get(raw)
+            assertEquals(JsonPrimitive(true), shell["keep"])
+            assertEquals(home.path, shell.string("cwd"))
+            assertEquals("0", shell.getValue("labels").jsonObject.string("herdr.seen"))
+            withTimeout(10_000) { manager.snapshot.first { s -> s.agents.any { it.paneId == first && it.status == AgentStatus.Working } } }
+            manager.submit(first, "quit")
+            withTimeout(10_000) { while ("agent-finished" !in manager.read(first).text) delay(50) }
+            manager.submit(first, "printf 'back-%s\\n' shell")
+            withTimeout(10_000) { while ("back-shell" !in manager.read(first).text) delay(50) }
+
+            if (appHome != null) {
+                File(appHome, "open-window").createNewFile()
+                withTimeout(30_000) { while (!runCatching { "Phone space" in desktop("ls") }.getOrDefault(false)) delay(150) }
+                beforeSet.set {
+                    // A real window commits another named tab between OpenHerdr's get and set.
+                    desktop("do", "tab.new", "--space", target.space, "--name", "Desktop racing tab", "--focus", "false")
+                    runBlocking { withTimeout(8_000) {
+                        while ("Desktop racing tab" !in observer.layout(null).toString()) delay(50)
+                    } }
+                }
+            }
+            val second = manager.createTab(core, workspace, "Phone tab", "printf 'tab-%s\\n' started")
+            withTimeout(10_000) { while ("tab-started" !in manager.read(second).text) delay(50) }
+            val after = observer.layout(null)!!
+            val parsed = CoreLayout.decode(after)
+            val group = parsed.space(target.space)!!
+            val tabs = group.objects("tabs")
+            val newTab = tabs.single { it.string("name") == "Phone tab" }
+            val secondAddress = BackendId.parse(second, "pane").second
+            val label = observer.get(secondAddress).getValue("labels").jsonObject
+            assertEquals(newTab.string("id"), label.string("herdr.tab"))
+            assertEquals(target.space, label.string("herdr.space"))
+            assertTrue(CoreTopology().join(observer.list().objects("terminals"), mapOf(null to after)).panes
+                .any { it.id == secondAddress && it.tabId.endsWith("/" + newTab.string("id")) })
+            if (appHome != null) {
+                assertEquals(3, tabs.size)
+                assertTrue(tabs.any { it.string("name") == "Desktop racing tab" })
+                withTimeout(10_000) { while ("Phone tab" !in desktop("ls")) delay(50) }
+            } else assertEquals(2, tabs.size)
+            assertEquals(snapshot.workspaces.filter { BackendId.parse(it.id, "space").first.kind == BackendKind.Tui },
+                manager.snapshot.value.workspaces.filter { BackendId.parse(it.id, "space").first.kind == BackendKind.Tui })
+        } finally {
+            manager.disconnect()
+            scope.cancel()
+        }
+    }
 }

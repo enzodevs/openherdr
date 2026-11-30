@@ -36,6 +36,8 @@ an isolated core with explicit `HC_SESSION`, `HC_SOCKET` and XDG directories. It
 tab, uses its explicit scratch core path and named TUI socket on one pinned connection and removes its daemons and state on exit.
 Set `OPENHERDR_IT_PORT` to use a different loopback port. Always pass the scratch session explicitly to
 TUI CLI calls, including commands from the fake agent. Never send test input to either user's default server.
+Add `--desktop` after `--isolated` to check adoption, concurrent edits and `herdr-app ls` using the installed
+herdr-app, xvfb-run and dbus-run-session in a private app home and virtual display.
 
 ## Architecture
 
@@ -57,8 +59,9 @@ TUI CLI calls, including commands from the fake agent. Never send test input to 
   `CoreTopology` joins live terminal addresses to machine-local `herdr-app` layout documents, keeps unmatched
   terminals under Unplaced, and derives attention from the program report, turn and shared `herdr.seen`.
   Only a fresh terminal-view read of the displayed core turn can advance seen. Core shell creation
-  labels the request so a lost reply can be reconciled from the live terminal list before another create.
-  Core also supports confirmed terminal kills. Layout management and ANSI are TUI capabilities.
+  labels the request so a lost reply can be reconciled before another create. Core space and tab creation
+  merges labeled terminals into the versioned desktop document. Pending creates survive phone process loss.
+  Core also supports confirmed terminal kills. Group rename, group close, directional splits and ANSI are TUI capabilities.
   TUI creates use `focus: false` so the PC keeps its focus; closes always go through a confirmation that lists what ends.
 - `transcript/` — chat view of agent sessions. herdr integrations report `agent_session` (Claude Code and Codex: an
   id; Pi: a path). `TranscriptLocator` finds the JSONL over SFTP (Claude: `~/.claude/projects/<cwd with
