@@ -211,6 +211,7 @@ class SshHerdrIntegrationTest {
             lost.set(true)
             val recovered = withTimeout(10_000) { manager.snapshot.first { opens.get() >= 2 && it.backends.size == 2 } }
             assertEquals(healthy.tuiConnection, recovered.tuiConnection)
+            assertEquals(healthy.tuiRevision, recovered.tuiRevision)
         } finally {
             manager.disconnect()
             scope.cancel()

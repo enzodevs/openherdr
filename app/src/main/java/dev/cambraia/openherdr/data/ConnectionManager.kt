@@ -85,6 +85,7 @@ data class Snapshot(
     val warnings: List<String> = emptyList(),
     val probed: Set<BackendKind> = emptySet(),
     val tuiConnection: Long = 0,
+    val tuiRevision: Long = 0,
 ) {
     fun groupClosePlan(key: String, type: String): GroupClosePlan? {
         val (backend, _) = BackendId.parse(key, type)
@@ -337,6 +338,8 @@ class ConnectionManager(
         val outcomes = mutableMapOf<BackendKind, String?>()
         fun publish(kind: BackendKind, current: Active?, issue: String?) = synchronized(this@ConnectionManager) {
             if (generation != token) return@synchronized
+            val tuiChanged = kind == BackendKind.Tui && (active[kind] !== current ||
+                current != null && listings[kind] != current.snapshot)
             outcomes[kind] = issue
             if (kind == BackendKind.Tui && current != null && current !== active[kind]) tuiConnection++
             if (current == null) active.remove(kind) else active[kind] = current
@@ -348,6 +351,7 @@ class ConnectionManager(
             val next = Snapshot(parts.flatMap { it.agents }, parts.flatMap { it.workspaces },
                 parts.flatMap { it.tabs }, parts.flatMap { it.panes }, parts.flatMap { it.commands.entries }.associate { it.toPair() },
                 home = link.files?.home, loaded = parts.isNotEmpty(), revision = previous.revision,
+                tuiRevision = previous.tuiRevision + if (tuiChanged) 1 else 0,
                 tuiConnection = tuiConnection, backends = active.values.map { it.backend.id }.toSet(), probed = outcomes.keys.toSet(),
                 shellTargets = parts.flatMap { it.shellTargets.entries }.associate { it.toPair() },
                 turns = parts.flatMap { it.turns.entries }.associate { it.toPair() }, warnings = warnings)

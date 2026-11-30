@@ -209,7 +209,7 @@ private fun ScreenContent(
                 paneId = screen.paneId,
                 node = remember(snapshot) { Topology.find(Topology.build(snapshot), screen.paneId) },
                 home = snapshot.home,
-                revision = snapshot.revision,
+                revision = if (backend.kind == BackendKind.Tui) snapshot.tuiRevision else snapshot.revision,
                 files = { app.connections.files(screen.paneId) },
                 backend = backend.kind,
                 tuiConnection = snapshot.tuiConnection,
