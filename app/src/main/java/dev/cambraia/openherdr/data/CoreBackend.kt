@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+@kotlinx.serialization.Serializable
 data class ShellTarget(val machine: String?, val space: String, val tab: String)
 
 class ClosePlanChanged(val affected: Map<String, String>) :

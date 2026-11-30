@@ -3,7 +3,7 @@ package dev.cambraia.openherdr.protocol
 import dev.cambraia.openherdr.data.BackendId
 import dev.cambraia.openherdr.data.BackendKind
 import dev.cambraia.openherdr.data.CoreBackend
-import dev.cambraia.openherdr.data.CoreShellCreations
+import dev.cambraia.openherdr.data.CoreCreations
 import dev.cambraia.openherdr.data.ShellTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -167,12 +167,12 @@ class CoreClientTest {
         }
         val client = CoreClient(open, rpcTimeoutMillis = 200)
         val id = BackendId("profile", BackendKind.Core, client.hello())
-        val creates = CoreShellCreations()
+        val creates = CoreCreations()
         val tab = ShellTarget(null, "sp1", "tb1")
-        assertThrows(CreationUncertain::class.java) { runBlocking { creates.create(CoreBackend(id, client), tab) } }
-        assertThrows(CreationUncertain::class.java) { runBlocking { creates.create(CoreBackend(id, client), tab) } }
+        assertThrows(CreationUncertain::class.java) { runBlocking { creates.shell(CoreBackend(id, client), tab) } }
+        assertThrows(CreationUncertain::class.java) { runBlocking { creates.shell(CoreBackend(id, client), tab) } }
         listingAvailable = true
-        assertEquals("t1", creates.create(CoreBackend(id, client), tab))
+        assertEquals("t1", creates.shell(CoreBackend(id, client), tab))
         assertEquals(listOf("doc.get", "terminal.run", "terminal.list", "terminal.list"), calls.filter { it != "hello" })
     }
 
