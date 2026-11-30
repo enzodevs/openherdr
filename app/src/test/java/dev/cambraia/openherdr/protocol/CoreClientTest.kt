@@ -39,6 +39,15 @@ class CoreClientTest {
         return JsonObject(reply + ("id" to JsonPrimitive(id))).toString() + "\n"
     }
 
+    @Test fun coreCreateCapabilitiesComeFromHello() = runBlocking {
+        val full = CoreClient(opener(listOf(captured("discovery", 1, 1)), mutableListOf()))
+        full.hello()
+        assertTrue(full.canStartShell && full.canWriteLayout)
+        val limited = CoreClient(opener(listOf(hello(1, "older")), mutableListOf()))
+        limited.hello()
+        assertFalse(limited.canStartShell || limited.canWriteLayout)
+    }
+
     @Test fun dependentCloseRequiresConfirmationOfChangedDescendants() = runBlocking {
         val writes = mutableListOf<ByteArrayOutputStream>()
         fun identity(id: Int) = captured("discovery", id, 1)

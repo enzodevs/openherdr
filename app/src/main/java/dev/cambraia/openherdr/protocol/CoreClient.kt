@@ -66,12 +66,16 @@ class SubmissionUncertain(cause: Throwable) :
     IOException("Delivery is uncertain. Check the terminal before sending again. Your draft is saved.", cause)
 
 class CreationUncertain(cause: Throwable) :
-    IOException("Shell creation is uncertain. Check the live terminals before creating another shell.", cause)
+    IOException("Creation is uncertain. Check the previous request before creating again.", cause)
 
 class CoreClient(private val opener: StreamOpener, private val io: CoroutineDispatcher = Dispatchers.IO,
                  private val rpcTimeoutMillis: Long = 30_000) {
     private val ids = AtomicLong()
     @Volatile private var instance: String? = null
+    internal var canStartShell = false
+        private set
+    internal var canWriteLayout = false
+        private set
     private val generation = buildJsonObject { put("generation", 1) }
 
     private fun exchange(stream: SocketStream, reader: java.io.BufferedReader, method: String, params: JsonObject, writing: AtomicBoolean? = null): JsonObject {
@@ -83,12 +87,14 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         return CoreProtocol.result(reader.readLine(), id)
     }
 
-    private fun identify(stream: SocketStream, reader: java.io.BufferedReader): String {
+    private fun handshake(stream: SocketStream, reader: java.io.BufferedReader): JsonObject {
         val result = exchange(stream, reader, "hello", generation)
         require(result["generation"] == JsonPrimitive(1)) { "Unsupported core generation" }
-        return result.getValue("core").jsonObject.string("id")?.takeIf { it.isNotBlank() }
-            ?: throw IOException("Missing core identity")
+        return result
     }
+
+    private fun JsonObject.instanceId() = getValue("core").jsonObject.string("id")?.takeIf { it.isNotBlank() }
+        ?: throw IOException("Missing core identity")
 
     // Opening an SSH channel is blocking. A cancelled caller can leave immediately even
     // when a provider ignores interruption. A stream returned after cancellation is closed.
@@ -116,17 +122,21 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
 
     suspend fun hello(): String {
         val discovered = withTimeoutOrNull(15_000) {
-            withStream { identify(it, it.input.bufferedReader()) }
+            withStream { handshake(it, it.input.bufferedReader()) }
         } ?: throw IOException("Timed out waiting for core hello")
-        instance = discovered
-        return discovered
+        val methods = (discovered["methods"] as? JsonArray).orEmpty()
+        canStartShell = JsonPrimitive("terminal.run") in methods &&
+            JsonPrimitive("shell") in (discovered["features"] as? JsonArray).orEmpty()
+        canWriteLayout = JsonPrimitive("doc.get") in methods && JsonPrimitive("doc.set") in methods
+        instance = discovered.instanceId()
+        return discovered.instanceId()
     }
 
     // Replacing the socket can reuse t1 for a different program. Verify the instance on
     // the very connection carrying the operation before delivering any input or kill.
     private fun checkInstance(stream: SocketStream, reader: java.io.BufferedReader) {
         val expected = checkNotNull(instance) { "Discover core before opening a terminal" }
-        if (identify(stream, reader) != expected) throw IOException("Core instance changed")
+        if (handshake(stream, reader).instanceId() != expected) throw IOException("Core instance changed")
     }
 
     private suspend fun call(method: String, params: JsonObject = buildJsonObject {}, uncertain: ((Exception) -> IOException)? = null): JsonObject {
@@ -144,6 +154,12 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         } catch (e: CancellationException) {
             throw e
         } catch (e: HerdrException) {
+            // A forwarded call can lose its reply inside core. Even a local holder timeout
+            // can follow a successful spawn. Only explicit rejections release a create request.
+            if (writing?.get() == true && method in setOf("terminal.run", "doc.set") &&
+                e.code !in setOf("invalid_params", "invalid_template", "config", "name_taken", "not_found",
+                    "machine_unknown", "unknown_method", "needs_update", "needs_login", "denied", "conflict")
+            ) throw uncertain(e)
             throw e
         } catch (e: Exception) {
             if (writing?.get() == true) throw uncertain(e)
@@ -151,16 +167,39 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         }
     }
 
-    suspend fun list() = call("terminal.list")
+    suspend fun list(all: Boolean = false) = call("terminal.list", buildJsonObject { if (all) put("all", true) })
     private fun terminal(address: String, fields: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
         put("terminal", address)
         fields()
     }
     suspend fun get(address: String) = call("terminal.get", terminal(address))
-    suspend fun layout(machine: String?) = call("doc.get", buildJsonObject {
+    private fun document(machine: String?, fields: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
         put("name", "herdr-app")
         machine?.let { put("on", it) }
-    }).getValue("value").takeUnless { it == JsonNull }?.jsonObject
+        fields()
+    }
+
+    data class LayoutRevision(val value: JsonObject?, val version: Long)
+
+    suspend fun layoutRevision(machine: String?): LayoutRevision {
+        val r = call("doc.get", document(machine))
+        val version = (r["version"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+        require(version != null && version >= 0) { "Layout document has no valid revision" }
+        val value = r.getValue("value")
+        require(value == JsonNull || value is JsonObject) { "Cannot decode herdr-app layout document" }
+        return LayoutRevision(value as? JsonObject, version)
+    }
+
+    suspend fun layout(machine: String?) = layoutRevision(machine).value
+
+    suspend fun setLayout(machine: String?, revision: Long, value: JsonObject) {
+        val result = call("doc.set", document(machine) {
+            put("version", revision)
+            put("value", value)
+        }, uncertain = ::CreationUncertain)
+        if (result["version"] != JsonPrimitive(revision + 1))
+            throw CreationUncertain(IOException("Missing layout write acknowledgement"))
+    }
 
     suspend fun read(address: String, lines: Int): PaneRead {
         val r = call("terminal.read", terminal(address) { put("lines", lines.coerceAtLeast(0)) })
@@ -188,7 +227,9 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
                 put("herdr.seen", "0")
             }
         }, uncertain = ::CreationUncertain)
-        return r.string("address")?.takeIf { it.isNotBlank() } ?: throw CreationUncertain(IOException("Missing terminal address"))
+        return r.string("address")?.takeIf {
+            it.substringAfterLast('/').isNotBlank() && it.substringBeforeLast('/', "").ifEmpty { null } == machine
+        } ?: throw CreationUncertain(IOException("Missing or unexpected terminal address"))
     }
 
     suspend fun kill(address: String) { call("terminal.kill", terminal(address)) }
