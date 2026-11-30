@@ -8,6 +8,31 @@ import kotlinx.serialization.json.JsonPrimitive
 
 data class ShellTarget(val machine: String?, val space: String, val tab: String)
 
+class ClosePlanChanged(val affected: Map<String, String>) :
+    java.io.IOException("The affected terminals changed. Review the list and confirm again.")
+
+internal fun affectedTerminals(address: String, records: List<JsonObject>): Map<String, String> {
+    val live = records.filter { it.string("state") == "live" }.associateBy { requireNotNull(it.string("address")) }
+    require(address in live) { "Terminal is no longer running" }
+    val children = live.values.filter { it["die_with_parent"] == JsonPrimitive(true) }.groupBy { child ->
+        val parent = child.string("parent")
+        val machine = child.string("address")!!.substringBeforeLast('/', "")
+        if (machine.isNotEmpty() && parent != null && '/' !in parent) "$machine/$parent" else parent
+    }
+    val affected = linkedMapOf<String, String>()
+    val pending = ArrayDeque(listOf(address))
+    while (pending.isNotEmpty()) {
+        val id = pending.removeFirst()
+        if (id in affected) continue
+        val record = live.getValue(id)
+        val foreground = record["foreground"] as? JsonObject
+        affected[id] = listOfNotNull(id, record.string("name"), record.string("title"),
+            foreground?.string("name"), record.string("cwd")).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+        children[id].orEmpty().forEach { pending.add(it.string("address")!!) }
+    }
+    return affected
+}
+
 internal class CoreBackend(override val id: BackendId, val client: CoreClient) : TerminalBackend {
     private val topology = CoreTopology()
     override suspend fun snapshot(): Snapshot {
@@ -30,7 +55,13 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
     override suspend fun read(address: String, lines: Int) = client.read(address, lines)
     override suspend fun submit(address: String, text: String) = client.submit(address, text)
     override suspend fun keys(address: String, keys: List<String>) = client.keys(address, keys)
-    override suspend fun closePane(address: String) = client.kill(address)
+    suspend fun closePlan(address: String) = affectedTerminals(address, client.list().objects("terminals"))
+
+    override suspend fun closePane(address: String, confirmed: Set<String>) {
+        val latest = closePlan(address)
+        if (latest.keys != confirmed) throw ClosePlanChanged(latest)
+        client.kill(address)
+    }
 
     suspend fun createShell(target: ShellTarget): String {
         val space = client.layout(target.machine)?.objects("spaces")?.firstOrNull { it.string("id") == target.space }

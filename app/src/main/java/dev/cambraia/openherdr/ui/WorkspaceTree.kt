@@ -1,6 +1,9 @@
 package dev.cambraia.openherdr.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -329,9 +332,8 @@ fun ConfirmCloseDialog(title: String, lines: List<String>, warning: String?, onC
     ActionDialog(title, "Close", danger = true, onConfirm = onClose, onDismiss = onDismiss) {
         if (lines.isNotEmpty()) {
             Text("This ends:", style = MaterialTheme.typography.bodyMedium)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                lines.take(8).forEach { Text("• $it", fontFamily = Mono, fontSize = 12.sp, color = Graphite.muted, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                if (lines.size > 8) Text("and ${lines.size - 8} more", style = MaterialTheme.typography.bodySmall, color = Graphite.muted)
+            Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                lines.forEach { Text("• $it", fontFamily = Mono, fontSize = 12.sp, color = Graphite.muted, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             }
         }
         warning?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Graphite.needsYou) }

@@ -49,7 +49,7 @@ internal interface TerminalBackend {
     suspend fun read(address: String, lines: Int): PaneRead
     suspend fun submit(address: String, text: String)
     suspend fun keys(address: String, keys: List<String>)
-    suspend fun closePane(address: String)
+    suspend fun closePane(address: String, confirmed: Set<String>)
 }
 
 internal class TuiBackend(override val id: BackendId, val client: HerdrClient) : TerminalBackend {
@@ -67,5 +67,5 @@ internal class TuiBackend(override val id: BackendId, val client: HerdrClient) :
     override suspend fun read(address: String, lines: Int) = client.read(address, lines, ansi = id.kind.ansi)
     override suspend fun submit(address: String, text: String) = client.submit(address, text)
     override suspend fun keys(address: String, keys: List<String>) = client.sendKeys(address, keys)
-    override suspend fun closePane(address: String) = client.closePane(address)
+    override suspend fun closePane(address: String, confirmed: Set<String>) = client.closePane(address)
 }

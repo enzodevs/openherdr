@@ -207,7 +207,7 @@ class SshHerdrIntegrationTest {
             withTimeout(10_000) { manager.snapshot.first { s -> s.agents.any { it.paneId == pane && it.status == AgentStatus.Done } } }
             manager.markSeen(pane, manager.snapshot.value.turns.getValue(pane))
             withTimeout(10_000) { manager.snapshot.first { s -> s.agents.any { it.paneId == pane && it.status == AgentStatus.Idle } } }
-            manager.closePane(pane)
+            manager.closePane(pane, manager.coreClosePlan(pane).keys)
             withTimeout(10_000) { manager.snapshot.first { s -> s.panes.none { it.id == pane } } }
             assertEquals("finished", observer.get(address)["state"]!!.jsonPrimitive.content)
             assertEquals(1, links.get())

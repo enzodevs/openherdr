@@ -177,7 +177,8 @@ fun AgentScreen(
     submit: suspend (String, String) -> Unit,
     sendKeys: suspend (String, List<String>) -> Unit,
     onRename: suspend (String?) -> Unit,
-    onClose: suspend () -> Unit,
+    coreClosePlan: suspend () -> Map<String, String>,
+    onClose: suspend (Set<String>) -> Unit,
     onBack: () -> Unit,
 ) {
     val agent = node?.agent
@@ -199,7 +200,7 @@ fun AgentScreen(
     var keysOpen by rememberSaveable { mutableStateOf(false) }
     var confirmInterrupt by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
-    var closing by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf<Map<String, String>?>(null) }
     var seen by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -391,7 +392,13 @@ fun AgentScreen(
                 node, paneId, home, chatCapable, mode, onMode = { mode = it }, onBack = onBack,
                 actions = listOfNotNull(
                     MenuAction("Rename pane") { renaming = true }.takeIf { backend.managesLayout },
-                    MenuAction("Close pane…", danger = true) { closing = true },
+                    MenuAction("Close pane…", danger = true) {
+                        if (backend == BackendKind.Core) scope.launch {
+                            try { closing = coreClosePlan() }
+                            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Could not list affected terminals") }
+                        } else if (node != null) closing = mapOf(paneId to describePanes(listOf(node), home).single())
+                    },
                 ),
             )
 
@@ -477,10 +484,17 @@ fun AgentScreen(
     if (renaming && node != null) {
         RenameDialog("Rename pane", node.pane.label.orEmpty(), allowEmpty = true, onRename = { onRename(it.ifEmpty { null }) }, onDismiss = { renaming = false })
     }
-    if (closing && node != null) {
+    val plan = closing
+    if (plan != null && node != null) {
         ConfirmCloseDialog(
-            "Close pane ${node.title}?", describePanes(listOf(node), home), agentWarning(listOf(node)),
-            onClose = onClose, onDismiss = { closing = false },
+            "Close pane ${node.title}?", plan.values.toList(),
+            if (backend == BackendKind.Core) "All listed terminals will stop. This cannot be undone." else agentWarning(listOf(node)),
+            onClose = {
+                try { onClose(plan.keys) } catch (e: dev.cambraia.openherdr.data.ClosePlanChanged) {
+                    closing = e.affected
+                    throw e
+                }
+            }, onDismiss = { closing = null },
         )
     }
 }

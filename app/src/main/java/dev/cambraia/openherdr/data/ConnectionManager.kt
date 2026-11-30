@@ -193,9 +193,14 @@ class ConnectionManager(
     suspend fun closeWorkspace(key: String) = tuiChange(key, "space") { closeWorkspace(it) }
     suspend fun closeTab(key: String) = tuiChange(key, "tab") { closeTab(it) }
 
-    suspend fun closePane(key: String) {
+    suspend fun coreClosePlan(key: String): Map<String, String> {
         val (current, raw) = route(key, "pane")
-        current.backend.closePane(raw)
+        return (current.backend as CoreBackend).closePlan(raw)
+    }
+
+    suspend fun closePane(key: String, confirmed: Set<String>) {
+        val (current, raw) = route(key, "pane")
+        current.backend.closePane(raw, confirmed)
         current.refresh.trySend(Unit)
     }
 

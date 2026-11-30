@@ -223,7 +223,8 @@ private fun ScreenContent(
                 submit = { pane, text -> app.connections.submit(pane, text) },
                 sendKeys = { pane, keys -> app.connections.sendKeys(pane, keys) },
                 onRename = { label -> app.connections.renamePane(screen.paneId, label) },
-                onClose = { app.connections.closePane(screen.paneId) },
+                coreClosePlan = { app.connections.coreClosePlan(screen.paneId) },
+                onClose = { app.connections.closePane(screen.paneId, it) },
                 onBack = { nav.pop() },
             )
         }

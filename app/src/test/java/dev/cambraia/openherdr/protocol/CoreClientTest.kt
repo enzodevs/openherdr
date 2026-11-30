@@ -27,6 +27,35 @@ class CoreClientTest {
     private fun messages(stream: ByteArrayOutputStream) = stream.toString("UTF-8").trim().lines()
         .map { Json.parseToJsonElement(it).jsonObject }
 
+    private fun captured(file: String, id: Int, index: Int): String {
+        val reply = javaClass.getResource("/herdr-core/$file.ndjson")!!.readText().lines()
+            .filter { it.isNotBlank() }.map { Json.parseToJsonElement(it).jsonObject }
+            .filter { "result" in it }[index]
+        return JsonObject(reply + ("id" to JsonPrimitive(id))).toString() + "\n"
+    }
+
+    @Test fun dependentCloseRequiresConfirmationOfChangedDescendants() = runBlocking {
+        val writes = mutableListOf<ByteArrayOutputStream>()
+        fun identity(id: Int) = captured("discovery", id, 1)
+        val client = CoreClient(opener(listOf(identity(1),
+            identity(2) + captured("dependents", 3, 0),
+            identity(4) + captured("dependents", 5, 1),
+            identity(6) + captured("dependents", 7, 1),
+            identity(8) + captured("lifecycle", 9, 0),
+        ), writes))
+        val backend = dev.cambraia.openherdr.data.CoreBackend(
+            dev.cambraia.openherdr.data.BackendId("fixture", dev.cambraia.openherdr.data.BackendKind.Core, client.hello()), client)
+        val first = backend.closePlan("t1")
+        assertEquals(setOf("t1", "t2"), first.keys)
+        val changed = assertThrows(dev.cambraia.openherdr.data.ClosePlanChanged::class.java) {
+            runBlocking { backend.closePane("t1", first.keys) }
+        }
+        assertEquals(setOf("t1", "t2", "t4"), changed.affected.keys)
+        assertFalse(writes.any { "terminal.kill" in it.toString() })
+        backend.closePane("t1", changed.affected.keys)
+        assertEquals("terminal.kill", messages(writes.last()).last().string("method"))
+    }
+
     @Test fun replacingSocketCannotDeliverCloseToAnotherInstance() {
         val writes = mutableListOf<ByteArrayOutputStream>()
         val client = CoreClient(opener(listOf(hello(1,"first"), hello(2,"replacement")), writes), Dispatchers.Unconfined)
