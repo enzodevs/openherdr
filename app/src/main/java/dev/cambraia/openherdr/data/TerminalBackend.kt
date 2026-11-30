@@ -36,6 +36,7 @@ internal fun Snapshot.qualified(id: BackendId): Snapshot {
         agents = agents.map { it.copy(paneId = pane(it.paneId), tabId = tab(it.tabId), workspaceId = workspace(it.workspaceId),
             terminalId = id.key("terminal", it.terminalId)) },
         commands = commands.mapKeys { pane(it.key) },
+        spaceTargets = spaceTargets.mapKeys { workspace(it.key) },
         shellTargets = shellTargets.mapKeys { tab(it.key) },
         turns = turns.mapKeys { pane(it.key) },
         backends = setOf(id),

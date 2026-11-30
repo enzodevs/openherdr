@@ -86,7 +86,19 @@ data class Snapshot(
     val probed: Set<BackendKind> = emptySet(),
     val tuiConnection: Long = 0,
     val tuiRevision: Long = 0,
+    val spaceTargets: Map<String, SpaceTarget> = emptyMap(),
+    val coreCanCreateSpace: Boolean = false,
 ) {
+    fun createDestinations(objectType: CreateObject): List<BackendId> = backends.filter { id ->
+        when (objectType) {
+            CreateObject.Workspace -> id.kind == BackendKind.Tui || coreCanCreateSpace
+            CreateObject.Tab -> if (id.kind == BackendKind.Core) spaceTargets.isNotEmpty()
+                else workspaces.any { BackendId.parse(it.id, "space").first == id }
+            CreateObject.Shell -> id.kind == BackendKind.Core && shellTargets.isNotEmpty()
+            CreateObject.SplitPane -> id.kind == BackendKind.Tui && panes.any { BackendId.parse(it.id, "pane").first == id }
+        }
+    }.sortedBy { it.kind.ordinal }
+
     fun confirmDisplayedGroup(key: String, type: String, shown: List<PaneNode>): GroupClosePlan? =
         groupClosePlan(key, type)?.takeIf { plan -> plan.panes == shown.mapTo(mutableSetOf()) { it.id } }
 
@@ -116,6 +128,7 @@ class ConnectionManager(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val pollMillis: Long = 30_000,
     private val livenessMillis: Long = 5_000,
+    creationJournal: java.io.File? = null,
 ) {
     private val _connection = MutableStateFlow<Connection>(Connection.Idle)
     val connection: StateFlow<Connection> = _connection.asStateFlow()
@@ -131,7 +144,7 @@ class ConnectionManager(
     private var tuiConnection = 0L
     private var generation = 0L
     private var job: Job? = null
-    private val shellCreations = CoreShellCreations()
+    private val coreCreations = CoreCreations(creationJournal)
     private val active = mutableMapOf<BackendKind, Active>()
 
     @Synchronized
@@ -235,29 +248,40 @@ class ConnectionManager(
         current.refresh.trySend(Unit)
     }
 
-    suspend fun createWorkspace(label: String?, cwd: String?, command: String?): String {
-        val current = synchronized(this) { active[BackendKind.Tui] } ?: throw IOException("Workspace creation unavailable")
-        return created(current, current.tui().createWorkspace(label, cwd), command)
+    suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?): String {
+        val current = synchronized(this) { active[backend.kind]?.takeIf { it.backend.id == backend } }
+            ?: throw IOException("Backend disconnected")
+        val core = current.backend as? CoreBackend
+        return if (core == null) created(current, current.tui().createWorkspace(label, cwd), command)
+        else created(current, withContext(io) { coreCreations.workspace(core, label, cwd ?: current.link.files?.home, command) }, null)
     }
 
-    suspend fun createTab(workspaceId: String, label: String?, command: String?): String {
+    suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?): String {
         val (current, raw) = route(workspaceId, "space")
-        return created(current, current.tui().createTab(raw, label), command)
+        require(current.backend.id == backend) { "Workspace belongs to another backend" }
+        val core = current.backend as? CoreBackend
+        return if (core == null) created(current, current.tui().createTab(raw, label), command)
+        else {
+            val parent = snapshot.value.spaceTargets[workspaceId] ?: throw IOException("Space is no longer available")
+            created(current, withContext(io) { coreCreations.tab(core, parent, label, command) }, null)
+        }
     }
 
-    suspend fun createPane(targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?): String {
+    suspend fun createPane(backend: BackendId, targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?): String {
         val (current, raw) = route(targetPaneId, "pane")
+        require(current.backend.id == backend) { "Pane belongs to another backend" }
         val client = current.tui()
         val pane = client.splitPane(raw, direction, cwd)
         if (label != null) client.renamePane(pane, label)
         return created(current, pane, command)
     }
 
-    suspend fun createShell(tabId: String): String {
+    suspend fun createShell(backend: BackendId, tabId: String, command: String? = null): String {
         val (current, _) = route(tabId, "tab")
+        require(current.backend.id == backend) { "Tab belongs to another backend" }
         val target = _snapshot.value.shellTargets[tabId] ?: throw IOException("Tab is no longer available")
-        val backend = current.backend as? CoreBackend ?: throw IOException("Core shell creation unavailable")
-        return created(current, shellCreations.create(backend, target), null)
+        val core = current.backend as? CoreBackend ?: throw IOException("Core shell creation unavailable")
+        return created(current, withContext(io) { coreCreations.shell(core, target, command) }, null)
     }
 
     private suspend fun created(current: Active, raw: String, command: String?): String {
@@ -356,6 +380,8 @@ class ConnectionManager(
                 home = link.files?.home, loaded = parts.isNotEmpty(), revision = previous.revision,
                 tuiRevision = previous.tuiRevision + if (tuiChanged) 1 else 0,
                 tuiConnection = tuiConnection, backends = active.values.map { it.backend.id }.toSet(), probed = outcomes.keys.toSet(),
+                coreCanCreateSpace = parts.any { it.coreCanCreateSpace },
+                spaceTargets = parts.flatMap { it.spaceTargets.entries }.associate { it.toPair() },
                 shellTargets = parts.flatMap { it.shellTargets.entries }.associate { it.toPair() },
                 turns = parts.flatMap { it.turns.entries }.associate { it.toPair() }, warnings = warnings)
             if (next != previous) _snapshot.value = next.copy(revision = previous.revision + 1)

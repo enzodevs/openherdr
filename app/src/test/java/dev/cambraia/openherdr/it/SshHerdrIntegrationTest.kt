@@ -244,7 +244,7 @@ class SshHerdrIntegrationTest {
             assertEquals(expectedCore, core.instance)
             assertTrue(snapshot.agents.any { it.agent == "fake" })
             val targetTab = snapshot.shellTargets.keys.single()
-            val pane = manager.createShell(targetTab)
+            val pane = manager.createShell(core, targetTab)
             val (instance, address) = BackendId.parse(pane, "pane")
             assertEquals(core, instance)
             val observer = CoreClient(ssh.coreOpeners(scratchCore).single())

@@ -2,10 +2,6 @@ package dev.cambraia.openherdr.data
 
 import dev.cambraia.openherdr.protocol.*
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.io.IOException
-import java.util.UUID
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonNull
@@ -49,7 +45,7 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
         val warnings = mutableListOf<String>()
         val docs = (listOf(null) + machines).associateWith { machine ->
             try {
-                client.layout(machine)
+                client.layout(machine) ?: CoreLayout(null).document
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -57,7 +53,13 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
                 null
             }
         }
-        return topology.join(list.objects("terminals"), docs, warnings)
+        val snapshot = topology.join(list.objects("terminals"), docs, warnings)
+        val groupCreate = client.canStartShell && client.canWriteLayout
+        return snapshot.copy(
+            coreCanCreateSpace = groupCreate && snapshot.coreCanCreateSpace,
+            spaceTargets = if (groupCreate) snapshot.spaceTargets else emptyMap(),
+            shellTargets = if (client.canStartShell) snapshot.shellTargets else emptyMap(),
+        )
     }
     override fun events(agents: Set<String>) = client.events()
     override suspend fun read(address: String, lines: Int) = client.read(address, lines)
@@ -80,51 +82,6 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
     }
 }
 
-/** Pending requests outlive rediscovery of the same backend on a fresh SSH transport. */
-internal class CoreShellCreations {
-    private val lock = Mutex()
-    private val pending = mutableMapOf<Pair<BackendId, ShellTarget>, String>()
-
-    suspend fun create(backend: CoreBackend, target: ShellTarget): String = lock.withLock {
-        val key = backend.id to target
-        val client = backend.client
-        pending[key]?.let { request ->
-            val address = try {
-                val listing = client.list()
-                if (target.machine != null && listing.objects("machines").none {
-                        it.string("name") == target.machine && it.string("state") == "connected"
-                    }) throw IOException("Target machine is offline")
-                listing.objects("terminals").firstOrNull {
-                    val machine = it.string("address")?.substringBeforeLast('/', "")?.ifEmpty { null }
-                    it.string("state") == "live" && machine == target.machine &&
-                        (it["labels"] as? JsonObject)?.string("openherdr.create") == request
-                }?.string("address")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw CreationUncertain(e)
-            }
-            pending.remove(key)
-            return@withLock address ?: throw IOException("Checked the live terminals. No shell from the previous request was found. Confirm to create a shell.")
-        }
-
-        val space = client.layout(target.machine)?.objects("spaces")?.singleOrNull { it.string("id") == target.space }
-        require(space != null && space.objects("tabs").count { it.string("id") == target.tab } == 1) { "Tab is no longer available" }
-        val request = UUID.randomUUID().toString()
-        pending[key] = request
-        try {
-            client.run(target.space, target.tab, target.machine, space.string("folder"), request).also { pending.remove(key) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: CreationUncertain) {
-            throw e
-        } catch (e: Exception) {
-            pending.remove(key)
-            throw e
-        }
-    }
-}
-
 /** Machine-local desktop layout and the core's independent, authoritative live-terminal list. */
 internal class CoreTopology {
     private data class Place(val space: String, val tab: String, val title: String?)
@@ -140,7 +97,7 @@ internal class CoreTopology {
 
     private fun decodeLayout(machine: String?, document: JsonObject, offset: Int) = Layout().apply {
         val spaceIds = mutableSetOf<String>()
-        for (space in document.getValue("spaces").jsonArray.map { it.jsonObject }) {
+        for (space in document["spaces"]?.jsonArray.orEmpty().map { it.jsonObject }) {
             val spaceId = requireNotNull(space.string("id")) { "Missing space ID" }
             require(spaceIds.add(spaceId)) { "Duplicate space ID $spaceId" }
             val key = "${escapeId(machine.orEmpty())}/${escapeId(spaceId)}"
@@ -148,7 +105,7 @@ internal class CoreTopology {
                 ?: space.string("folder")?.substringAfterLast('/')?.ifBlank { null }
                 ?: spaceId
             spaces += Workspace(key, offset + spaces.size + 1, listOfNotNull(machine, name).joinToString(" / "))
-            for ((index, tab) in space.getValue("tabs").jsonArray.map { it.jsonObject }.withIndex()) {
+            for ((index, tab) in space["tabs"]?.jsonArray.orEmpty().map { it.jsonObject }.withIndex()) {
                 val tabId = requireNotNull(tab.string("id")) { "Missing tab ID" }
                 val tabKey = "$key/${escapeId(tabId)}"
                 require(tabKey !in targets) { "Duplicate tab ID $tabId in space $spaceId" }
@@ -174,6 +131,8 @@ internal class CoreTopology {
         val tabs = mutableListOf<TabInfo>()
         val targets = mutableMapOf<String, ShellTarget>()
         val places = mutableMapOf<String, Place>()
+        val spaceTargets = mutableMapOf<String, SpaceTarget>()
+        var canCreateSpace = false
         for ((machine, doc) in documents) {
             if (doc == null) continue
             val layout = try {
@@ -185,6 +144,14 @@ internal class CoreTopology {
             spaces += layout.spaces
             tabs += layout.tabs
             targets += layout.targets
+            try {
+                val editable = CoreLayout.decode(doc)
+                if (machine == null) canCreateSpace = true
+                for ((ws, space) in layout.spaces.zip(editable.spaces))
+                    spaceTargets[ws.id] = SpaceTarget(machine, requireNotNull(space.string("id")))
+            } catch (e: IllegalArgumentException) {
+                warnings += "Layout on ${machine ?: "core"}: ${e.message}"
+            }
             places += layout.places
         }
         val panes = mutableListOf<Pane>()
@@ -233,7 +200,7 @@ internal class CoreTopology {
             spaces += Workspace("unplaced", spaces.size + 1, "Unplaced terminals")
             tabs += TabInfo("unplaced", "unplaced", 1, "Terminals")
         }
-        return Snapshot(agents, spaces, tabs, panes, commands, shellTargets = targets, turns = turns, warnings = warnings)
+        return Snapshot(agents, spaces, tabs, panes, commands, shellTargets = targets, spaceTargets = spaceTargets, coreCanCreateSpace = canCreateSpace, turns = turns, warnings = warnings)
     }
 
     private fun status(address: String, word: String?, turn: Long, seen: Long?): AgentStatus {

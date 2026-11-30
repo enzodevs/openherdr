@@ -233,11 +233,11 @@ private fun ScreenContent(
 }
 
 private class TreeActionsImpl(private val connections: ConnectionManager) : TreeActions {
-    override suspend fun createWorkspace(label: String?, cwd: String?, command: String?) = connections.createWorkspace(label, cwd, command)
-    override suspend fun createShell(tabId: String) = connections.createShell(tabId)
-    override suspend fun createTab(workspaceId: String, label: String?, command: String?) = connections.createTab(workspaceId, label, command)
-    override suspend fun createPane(targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?) =
-        connections.createPane(targetPaneId, direction, cwd, label, command)
+    override suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?) = connections.createWorkspace(backend, label, cwd, command)
+    override suspend fun createShell(backend: BackendId, tabId: String, command: String?) = connections.createShell(backend, tabId, command)
+    override suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?) = connections.createTab(backend, workspaceId, label, command)
+    override suspend fun createPane(backend: BackendId, targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?) =
+        connections.createPane(backend, targetPaneId, direction, cwd, label, command)
     override suspend fun renameWorkspace(workspaceId: String, label: String) = connections.renameWorkspace(workspaceId, label)
     override suspend fun renameTab(tabId: String, label: String) = connections.renameTab(tabId, label)
     override suspend fun closeGroup(key: String, type: String, plan: dev.cambraia.openherdr.data.GroupClosePlan) =
