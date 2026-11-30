@@ -43,8 +43,8 @@ TUI CLI calls, including commands from the fake agent. Never send test input to 
   `events.subscribe` is the only long-lived connection). `CoreClient` speaks generation 1 plain JSON-RPC,
   validates the core instance on each new connection and treats snapshots, events and missed notifications as invalidations. `Ansi` parses SGR for TUI color reads.
 - `ssh/` — JSch (`com.github.mwiede:jsch`). `SshSession` opens `direct-streamlocal@openssh.com` channels to the herdr
-  sockets. SFTP home identifies the TUI path. Core discovery checks an optional profile override, the root
-  `socket` setting in core config, the home owner's runtime path and the state fallback. SSH open failures
+  sockets. SFTP home identifies the TUI path. Core uses the profile's absolute socket path when supplied.
+  Otherwise discovery probes the home owner's runtime path and the state fallback. Remote core config stays unread. SSH open failures
   distinguish forwarding policy from an unavailable socket. No remote shell commands run. `PinnedHostKeys` is TOFU
   pinning per `host` / `[host]:port`. `EcdsaIdentity` turns JCA DER signatures into SSH ECDSA blobs.
 - `data/` — `ConnectionManager` (connect, subscribe, refresh on events, reconnect with backoff), `AgentAlerts` (pure

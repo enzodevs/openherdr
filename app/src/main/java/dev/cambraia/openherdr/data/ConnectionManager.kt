@@ -305,7 +305,7 @@ class ConnectionManager(
         }
     }
 
-    private suspend fun discover(kind: BackendKind, profile: ServerProfile, link: HerdrLink, coreOpeners: () -> List<StreamOpener>): TerminalBackend? {
+    private suspend fun discover(kind: BackendKind, profile: ServerProfile, link: HerdrLink): TerminalBackend? {
         if (kind == BackendKind.Tui) {
             val client = HerdrClient(link, io)
             return try {
@@ -314,7 +314,7 @@ class ConnectionManager(
             } catch (_: SocketUnavailable) { null }
         }
         var problem: Exception? = null
-        for (open in withContext(io) { coreOpeners() }) {
+        for (open in withContext(io) { link.coreOpeners(profile.coreSocketPath) }) {
             try {
                 val client = CoreClient(open, io)
                 return CoreBackend(BackendId(profile.id, kind, client.hello()), client)
@@ -333,7 +333,6 @@ class ConnectionManager(
 
     private suspend fun session(profile: ServerProfile, token: Long, link: HerdrLink, listings: MutableMap<BackendKind, Snapshot>,
                                 onHealthy: () -> Unit): Unit = coroutineScope {
-        val coreOpeners by lazy { link.coreOpeners(profile.coreSocketPath) }
         val outcomes = mutableMapOf<BackendKind, String?>()
         fun publish(kind: BackendKind, current: Active?, issue: String?) = synchronized(this@ConnectionManager) {
             if (generation != token) return@synchronized
@@ -363,7 +362,7 @@ class ConnectionManager(
             var attempt = 0
             while (true) {
                 try {
-                    val backend = discover(kind, profile, link) { coreOpeners }
+                    val backend = discover(kind, profile, link)
                     if (backend == null) {
                         publish(kind, null, null)
                         delay(absenceDelay(kind, ++attempt))

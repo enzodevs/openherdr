@@ -313,7 +313,7 @@ class ConnectionManagerTest {
     }
 
     @Test
-    fun absentCoreReusesDiscoveryAndLeavesRevisionStable() {
+    fun absentCoreReprobesMetadataAndLeavesTuiRevisionStable() {
         val tui = FakeHerdr().link()
         val metadata = AtomicInteger()
         val probes = AtomicInteger()
@@ -330,7 +330,7 @@ class ConnectionManagerTest {
         m.connect(profile)
         val snapshot = waitFor("both outcomes", { m.snapshot.value }) { it.loaded && it.probed.size == 2 }
         waitFor("three probes", { probes.get() }) { it >= 3 }
-        assertEquals(1, metadata.get())
+        assertTrue(metadata.get() >= 3)
         assertEquals(snapshot.revision, m.snapshot.value.revision)
         assertEquals(listOf(60L, 120L, 240L), (1..3).map { m.absenceDelay(BackendKind.Core, it) })
     }

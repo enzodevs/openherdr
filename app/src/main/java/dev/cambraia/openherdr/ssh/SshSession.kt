@@ -58,18 +58,9 @@ class SshSession private constructor(
     override val files: RemoteFiles get() = sftpFiles
 
     override fun coreOpeners(explicit: String?): List<StreamOpener> {
-        val configured = explicit ?: run {
-            val path = "$homeDir/.config/herdr-core/config.toml"
-            sftpFiles.size(path)?.let { size ->
-                require(size in 0..262144) { "herdr-core config.toml exceeds 256 KiB" }
-                val bytes = sftpFiles.read(path, 0, size.toInt() + 1)
-                require(bytes.size.toLong() == size) { "herdr-core config.toml changed during discovery" }
-                CoreSocketPaths.configSocket(bytes.decodeToString(throwOnInvalidSequence = true))
-            }
-        }
-        val uid = if (configured == null) try { sftpFiles.homeUid() } catch (_: SftpException) { null } else null
-        return CoreSocketPaths.candidates(homeDir, uid, configured).map { path ->
-            StreamOpener { open(path, configured != null) }
+        val uid = if (explicit == null) try { sftpFiles.homeUid() } catch (_: SftpException) { null } else null
+        return CoreSocketPaths.candidates(homeDir, uid, explicit).map { path ->
+            StreamOpener { open(path, explicit != null) }
         }
     }
 

@@ -18,7 +18,6 @@ markdown = "0.46.0"
 junit = "4.13.2"
 
 [libraries]
-tomlj = { module = "org.tomlj:tomlj", version = "1.0.0" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
 androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }

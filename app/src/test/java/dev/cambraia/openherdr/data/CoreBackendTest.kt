@@ -109,9 +109,7 @@ class CoreBackendTest {
         assertFalse(CoreProtocol.invalidates("""{"jsonrpc":"2.0","method":"event","params":{"type":"doc","data":{"name":"other"}}}"""))
     }
 
-    @Test fun socketDiscoveryUsesOnlyRootConfig() {
-        assertEquals("/run/my # socket",CoreSocketPaths.configSocket("socket = '/run/my # socket' # comment"))
-        assertNull(CoreSocketPaths.configSocket("[other]\nsocket = '/wrong'"))
+    @Test fun defaultCandidatesPreferRuntimeThenState() {
         val runtime="/run/user/1001/herdr-core/default.sock"
         assertEquals(listOf(runtime,"/home/demo/.local/state/herdr-core/default/default.sock"),CoreSocketPaths.candidates("/home/demo",1001,null))
     }
@@ -125,12 +123,5 @@ class CoreBackendTest {
         }
         assertNull(selected)
         assertEquals(listOf("/absent.sock"), attempted)
-    }
-
-    @Test fun multilineTomlValueCannotSupplySocket() {
-        val config = javaClass.getResource("/herdr-core/multiline.toml")!!.readText()
-        assertNull(CoreSocketPaths.configSocket(config))
-        assertEquals("/right", CoreSocketPaths.configSocket(config + "\nsocket = '/right'"))
-        assertThrows(IllegalArgumentException::class.java) { CoreSocketPaths.configSocket("socket = 123") }
     }
 }

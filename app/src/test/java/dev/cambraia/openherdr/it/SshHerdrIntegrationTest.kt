@@ -52,6 +52,10 @@ class SshHerdrIntegrationTest {
         return identity
     }
 
+    private val scratchCore get() = File(requireNotNull(stateDir), "run/herdr-core/fixture.sock").absolutePath.also {
+        require(it == System.getenv("OPENHERDR_IT_CORE_SOCKET"))
+    }
+
     private val target get() = SshTarget("127.0.0.1", port!!, requireNotNull(System.getProperty("user.name")), herdrSession)
 
     private fun expectedHostFingerprint(): String {
@@ -136,11 +140,29 @@ class SshHerdrIntegrationTest {
     }
 
     @Test
+    fun defaultDiscoveryDoesNotReadRemoteConfig() {
+        assumeTrue("requires isolated SFTP home", System.getenv("OPENHERDR_IT_SFTP_HOME") != null)
+        val dir = File(requireNotNull(System.getenv("OPENHERDR_IT_SFTP_HOME")))
+        require(dir == File(requireNotNull(stateDir), "home"))
+        val config = File(dir, ".config/herdr-core/config.toml").toPath()
+        val attributes = java.nio.file.Files.getFileAttributeView(config, java.nio.file.attribute.BasicFileAttributeView::class.java)
+        attributes.setTimes(null, java.nio.file.attribute.FileTime.fromMillis(1000), null)
+        val access = attributes.readAttributes().lastAccessTime()
+        val pins = pinnedStore()
+        SshSession.connect(target, newIdentity(true), pins).use { session ->
+            require(session.files.home == dir.absolutePath)
+            // Inspect candidates only. Neither default socket is opened.
+            assertEquals(2, session.coreOpeners(null).size)
+        }
+        assertEquals(access, attributes.readAttributes().lastAccessTime())
+    }
+
+    @Test
     fun `either backend can be absent without hiding the other`() = runBlocking {
         val expectedCore = System.getenv("OPENHERDR_IT_CORE_ID")
         assumeTrue("requires scripts/run-it.sh --isolated", expectedCore != null)
         val profile = ServerProfile(name = "standalone", host = target.host, port = target.port, user = target.user,
-            herdrSession = herdrSession)
+            herdrSession = herdrSession, coreSocketPath = scratchCore)
         val pins = pinnedStore()
         val identity = newIdentity(true)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -161,12 +183,47 @@ class SshHerdrIntegrationTest {
     }
 
     @Test
-    fun `auto discovers both backends and routes shell actions over one pinned session`() = runBlocking {
+    fun lostEstablishedCoreReprobesOnSamePinnedLink() = runBlocking {
+        assumeTrue("requires isolated core", System.getenv("OPENHERDR_IT_CORE_ID") != null)
+        val pins = pinnedStore()
+        val identity = newIdentity(true)
+        val opens = java.util.concurrent.atomic.AtomicInteger()
+        val lost = java.util.concurrent.atomic.AtomicBoolean()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val manager = ConnectionManager(scope, { profile ->
+            val ssh = SshSession.connect(profile.target, identity, pins)
+            object : HerdrLink by ssh {
+                override fun coreOpeners(explicit: String?): List<dev.cambraia.openherdr.protocol.StreamOpener> {
+                    require(explicit == scratchCore)
+                    val generation = opens.incrementAndGet()
+                    val real = ssh.coreOpeners(explicit).single()
+                    return listOf(dev.cambraia.openherdr.protocol.StreamOpener {
+                        if (generation == 1 && lost.get()) throw dev.cambraia.openherdr.ssh.SocketUnavailable(explicit, java.io.IOException(), true)
+                        real.open()
+                    })
+                }
+            }
+        }, pins, { _, _ -> }, pollMillis = 100)
+        try {
+            manager.connect(ServerProfile(name = "recovery", host = target.host, port = target.port, user = target.user,
+                herdrSession = herdrSession, coreSocketPath = scratchCore))
+            val healthy = withTimeout(10_000) { manager.snapshot.first { it.backends.size == 2 } }
+            lost.set(true)
+            val recovered = withTimeout(10_000) { manager.snapshot.first { opens.get() >= 2 && it.backends.size == 2 } }
+            assertEquals(healthy.tuiConnection, recovered.tuiConnection)
+        } finally {
+            manager.disconnect()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `connects to both backends and routes shell actions over one pinned session`() = runBlocking {
         val expectedCore = System.getenv("OPENHERDR_IT_CORE_ID")
         assumeTrue("requires scripts/run-it.sh --isolated", expectedCore != null)
         require(!herdrSession.isNullOrBlank() && herdrSession != "default")
         val profile = ServerProfile(id = "fixture", name = "SSH test", host = target.host, port = target.port,
-            user = target.user, herdrSession = herdrSession)
+            user = target.user, herdrSession = herdrSession, coreSocketPath = scratchCore)
         val pins = pinnedStore()
         val identity = newIdentity(true)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -189,7 +246,7 @@ class SshHerdrIntegrationTest {
             val pane = manager.createShell(targetTab)
             val (instance, address) = BackendId.parse(pane, "pane")
             assertEquals(core, instance)
-            val observer = CoreClient(ssh.coreOpeners(null).first())
+            val observer = CoreClient(ssh.coreOpeners(scratchCore).single())
             assertEquals(expectedCore, observer.hello())
             assertEquals("tb1", observer.get(address)["labels"]!!.jsonObject["herdr.tab"]!!.jsonPrimitive.content)
             assertTrue(manager.snapshot.value.panes.any { it.id == pane })
