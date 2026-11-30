@@ -33,7 +33,7 @@ JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 scripts/run-it.sh --isolated
 
 The harness creates a private SFTP home, host and client authorization files, a named TUI session and
 an isolated core with explicit `HC_SESSION`, `HC_SOCKET` and XDG directories. It seeds an empty desktop
-tab, tests discovery of both sockets on one pinned connection and removes its daemons and state on exit.
+tab, uses its explicit scratch core path and named TUI socket on one pinned connection and removes its daemons and state on exit.
 Set `OPENHERDR_IT_PORT` to use a different loopback port. Always pass the scratch session explicitly to
 TUI CLI calls, including commands from the fake agent. Never send test input to either user's default server.
 
@@ -56,7 +56,9 @@ TUI CLI calls, including commands from the fake agent. Never send test input to 
   and reconnects independently on one pinned SSH transport. IDs include profile, backend, instance and object type.
   `CoreTopology` joins live terminal addresses to machine-local `herdr-app` layout documents, keeps unmatched
   terminals under Unplaced, and derives attention from the program report, turn and shared `herdr.seen`.
-  Core can create a labeled shell in a desktop tab and kill a terminal. Layout management and ANSI are TUI capabilities.
+  Only a fresh terminal-view read of the displayed core turn can advance seen. Core shell creation
+  labels the request so a lost reply can be reconciled from the live terminal list before another create.
+  Core also supports confirmed terminal kills. Layout management and ANSI are TUI capabilities.
   TUI creates use `focus: false` so the PC keeps its focus; closes always go through a confirmation that lists what ends.
 - `transcript/` — chat view of agent sessions. herdr integrations report `agent_session` (Claude Code and Codex: an
   id; Pi: a path). `TranscriptLocator` finds the JSONL over SFTP (Claude: `~/.claude/projects/<cwd with
