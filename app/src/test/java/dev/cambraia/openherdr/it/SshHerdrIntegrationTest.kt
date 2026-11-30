@@ -198,7 +198,7 @@ class SshHerdrIntegrationTest {
                     val generation = opens.incrementAndGet()
                     val real = ssh.coreOpeners(explicit).single()
                     return listOf(dev.cambraia.openherdr.protocol.StreamOpener {
-                        if (generation == 1 && lost.get()) throw dev.cambraia.openherdr.ssh.SocketUnavailable(explicit, java.io.IOException(), true)
+                        if (generation == 1 && lost.get()) throw dev.cambraia.openherdr.ssh.SocketUnavailable(requireNotNull(explicit), java.io.IOException(), true)
                         real.open()
                     })
                 }

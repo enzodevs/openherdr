@@ -58,7 +58,7 @@ class SshSession private constructor(
     override val files: RemoteFiles get() = sftpFiles
 
     override fun coreOpeners(explicit: String?): List<StreamOpener> {
-        val uid = if (explicit == null) try { sftpFiles.homeUid() } catch (_: SftpException) { null } else null
+        val uid = if (explicit == null) try { socketStat(homeDir).uId.toLong() and 0xffffffffL } catch (_: SftpException) { null } else null
         return CoreSocketPaths.candidates(homeDir, uid, explicit).map { path ->
             StreamOpener { open(path, explicit != null) }
         }
@@ -75,8 +75,6 @@ class SshSession private constructor(
                 ?: (session.openChannel("sftp") as ChannelSftp).also { it.connect(CHANNEL_TIMEOUT_MS); channel = it }
             block(open)
         }
-
-        fun homeUid(): Long = sftp { it.stat(homeDir).uId.toLong() and 0xffffffffL }
 
         override fun size(path: String): Long? = try {
             sftp { it.stat(path) }.takeIf { !it.isDir }?.size
@@ -120,6 +118,26 @@ class SshSession private constructor(
         }
     }
 
+    // Socket diagnostics have their own SFTP channel, so uploads cannot hold their lock.
+    private fun socketStat(path: String): com.jcraft.jsch.SftpATTRS {
+        val channel = session.openChannel("sftp") as ChannelSftp
+        try {
+            return boundedSocketStat(CHANNEL_TIMEOUT_MS.toLong(), channel::disconnect) {
+                channel.connect(CHANNEL_TIMEOUT_MS)
+                channel.stat(path)
+            }
+        } finally {
+            channel.disconnect()
+        }
+    }
+
+    private fun socketExists(path: String): Boolean = try {
+        socketStat(path)
+        true
+    } catch (e: SftpException) {
+        if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) false else throw e
+    }
+
     override val isConnected: Boolean
         get() = session.isConnected
 
@@ -139,7 +157,7 @@ class SshSession private constructor(
             throw when (reason) {
                 1 -> ForwardDenied(path, e)
                 // OpenSSH also sends CONNECT_FAILED for a policy-denied streamlocal request.
-                2 -> if (sftpFiles.size(path) == null) SocketUnavailable(path, e, configured)
+                2 -> if (!socketExists(path)) SocketUnavailable(path, e, configured)
                     else ForwardDenied(path, e, confirmed = false)
                 else -> e
             }
@@ -214,5 +232,23 @@ class SshSession private constructor(
                 else -> SshFailure.Unreachable(e)
             }
         }
+    }
+}
+
+private val statTimeouts = java.util.concurrent.ScheduledThreadPoolExecutor(1) { task ->
+    Thread(task, "SSH stat timeout").apply { isDaemon = true }
+}.apply { removeOnCancelPolicy = true }
+
+internal fun <T> boundedSocketStat(timeoutMillis: Long, close: () -> Unit, stat: () -> T): T {
+    val expired = java.util.concurrent.atomic.AtomicBoolean(false)
+    val timeout = statTimeouts.schedule({
+        expired.set(true)
+        close()
+    }, timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+    try {
+        return stat()
+    } finally {
+        timeout.cancel(false)
+        if (expired.get()) throw IOException("Timed out checking remote socket metadata")
     }
 }

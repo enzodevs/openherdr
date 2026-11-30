@@ -56,6 +56,42 @@ class CoreClientTest {
         assertEquals("terminal.kill", messages(writes.last()).last().string("method"))
     }
 
+    @Test(timeout = 5000) fun stalledAcquisitionReturnsBeforeLateStreamAndClosesIt() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val client = CoreClient(StreamOpener {
+            if (calls.incrementAndGet() == 1) {
+                opener(listOf(captured("discovery", 1, 1)), mutableListOf()).open()
+            } else {
+                // Model a provider that swallows interruption before it returns the channel.
+                while (release.count > 0) try { release.await() } catch (_: InterruptedException) { }
+                object : SocketStream {
+                    override val input = ByteArrayInputStream(byteArrayOf())
+                    override val output = ByteArrayOutputStream()
+                    override fun close() { assertEquals(0, output.size()); closed.countDown() }
+                }
+            }
+        }, rpcTimeoutMillis = 100)
+        runBlocking { client.hello() }
+        try {
+            val failure = assertThrows(IOException::class.java) { runBlocking { client.submit("t1", "draft") } }
+            assertFalse(failure is SubmissionUncertain)
+            assertTrue(failure.message.orEmpty().contains("Timed out"))
+        } finally {
+            release.countDown()
+        }
+        assertTrue(closed.await(1, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
+    @Test(timeout = 5000) fun diagnosticStatDeadlineClosesItsOwnChannel() {
+        val disconnected = java.util.concurrent.CountDownLatch(1)
+        val failure = assertThrows(IOException::class.java) {
+            dev.cambraia.openherdr.ssh.boundedSocketStat(100, disconnected::countDown) { disconnected.await() }
+        }
+        assertTrue(failure.message.orEmpty().contains("metadata"))
+    }
+
     @Test(timeout = 5000) fun stalledRpcClosesChannelAndWrittenSubmissionIsUncertain() {
         val writes = mutableListOf<ByteArrayOutputStream>()
         val closed = java.util.concurrent.atomic.AtomicInteger()

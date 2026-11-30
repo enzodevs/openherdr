@@ -1,5 +1,6 @@
 package dev.cambraia.openherdr.protocol
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -86,9 +87,33 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
             ?: throw IOException("Missing core identity")
     }
 
+    // Opening an SSH channel is blocking. A cancelled caller can leave immediately even
+    // when a provider ignores interruption. A stream returned after cancellation is closed.
+    private suspend fun acquire(): SocketStream = suspendCancellableCoroutine { reply ->
+        val worker = CoroutineScope(Dispatchers.IO).launch {
+            try {
+                runInterruptible {
+                    reply.resume(opener.open()) { _, stream, _ -> stream.close() }
+                }
+            } catch (e: Exception) {
+                reply.resumeWith(Result.failure(e))
+            }
+        }
+        reply.invokeOnCancellation { worker.cancel() }
+    }
+
+    private suspend fun <T> withStream(block: (SocketStream) -> T): T = withContext(io) {
+        acquire().use { stream ->
+            suspendCancellableCoroutine { reply ->
+                reply.invokeOnCancellation { stream.close() }
+                if (reply.isActive) reply.resumeWith(runCatching { block(stream) })
+            }
+        }
+    }
+
     suspend fun hello(): String {
         val discovered = withTimeoutOrNull(15_000) {
-            runInterruptible(io) { opener.open().use { stream -> identify(stream, stream.input.bufferedReader()) } }
+            withStream { identify(it, it.input.bufferedReader()) }
         } ?: throw IOException("Timed out waiting for core hello")
         instance = discovered
         return discovered
@@ -105,20 +130,12 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         val writing = if (submission) AtomicBoolean(false) else null
         try {
             return withTimeoutOrNull(rpcTimeoutMillis) {
-                withContext(io) {
-                    suspendCancellableCoroutine { reply ->
-                        opener.open().use { stream ->
-                            reply.invokeOnCancellation { stream.close() }
-                            if (reply.isActive) {
-                                reply.resumeWith(runCatching {
-                                    val reader = stream.input.bufferedReader()
-                                    checkInstance(stream, reader)
-                                    reply.context.ensureActive()
-                                    exchange(stream, reader, method, params, writing)
-                                })
-                            }
-                        }
-                    }
+                val context = coroutineContext
+                withStream { stream ->
+                    val reader = stream.input.bufferedReader()
+                    checkInstance(stream, reader)
+                    context.ensureActive()
+                    exchange(stream, reader, method, params, writing)
                 }
             } ?: throw IOException("Timed out waiting for $method")
         } catch (e: CancellationException) {
@@ -185,7 +202,7 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
     }
 
     fun events(): Flow<Unit> = callbackFlow {
-        val stream = opener.open()
+        val stream = withTimeoutOrNull(15_000) { acquire() } ?: throw IOException("Timed out opening core events")
         launch(io) {
             runCatching {
                 val reader = stream.input.bufferedReader()
