@@ -7,7 +7,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 enum class BackendKind(val title: String, val managesLayout: Boolean, val ansi: Boolean) {
-    Tui("TUI", true, true), Core("Core", false, false)
+    Tui("Terminal", true, true), Core("Desktop", false, false)
 }
 
 internal fun escapeId(value: String): String = URLEncoder.encode(value, "UTF-8")
