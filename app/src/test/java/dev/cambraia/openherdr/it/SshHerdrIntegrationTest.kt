@@ -58,6 +58,17 @@ class SshHerdrIntegrationTest {
         require(it == System.getenv("OPENHERDR_IT_CORE_SOCKET"))
     }
 
+    private fun requireScratchTui(tui: BackendId): String {
+        val home = File(requireNotNull(stateDir), "home").absolutePath
+        require(System.getenv("OPENHERDR_IT_SFTP_HOME") == home && herdrSession == "oh-it") {
+            "TUI mutation requires the isolated SFTP home and oh-it session"
+        }
+        require(tui.kind == BackendKind.Tui && tui.instance == "$home/.config/herdr/sessions/oh-it/herdr.sock") {
+            "Selected TUI backend is outside the scratch session"
+        }
+        return home
+    }
+
     private val target get() = SshTarget("127.0.0.1", port!!, requireNotNull(System.getProperty("user.name")), herdrSession)
 
     private fun expectedHostFingerprint(): String {
@@ -181,7 +192,11 @@ class SshHerdrIntegrationTest {
             assertEquals(BackendKind.Tui, tuiOnly.backends.single().kind)
             assertTrue(tuiOnly.warnings.single().contains(File(stateDir, "absent.sock").absolutePath))
             val tui = tuiOnly.createDestinations(CreateObject.Workspace).single()
-            val first = manager.createWorkspace(tui, "TUI fixture", System.getenv("OPENHERDR_IT_SFTP_HOME"), "printf 'tui-%s\\n' ready")
+            val scratchHome = requireScratchTui(tui)
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                requireScratchTui(tui.copy(instance = "$scratchHome/.config/herdr/herdr.sock"))
+            }
+            val first = manager.createWorkspace(tui, "TUI fixture", scratchHome, "printf 'tui-%s\\n' ready")
             assertEquals(tui, BackendId.parse(first, "pane").first)
             withTimeout(8_000) { while ("tui-ready" !in manager.read(first).text) delay(50) }
         } finally {
