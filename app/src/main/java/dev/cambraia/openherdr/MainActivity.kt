@@ -199,8 +199,11 @@ private fun ScreenContent(
         is Screen.Agent -> key(screen.paneId) {
             val (backend, raw) = BackendId.parse(screen.paneId, "pane")
             LaunchedEffect(screen.paneId) {
-                if (backend.kind == BackendKind.Tui)
-                    app.drafts.migrate("${backend.profile}/$raw", screen.paneId)
+                if (backend.kind == BackendKind.Tui) {
+                    val old = "${backend.profile}/$raw"
+                    app.dictation.migrateDestination(old, screen.paneId)
+                    app.drafts.migrate(old, screen.paneId)
+                }
             }
             AgentScreen(
                 paneId = screen.paneId,

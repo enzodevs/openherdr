@@ -117,6 +117,10 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
         capture()
     }
 
+    suspend fun migrateDestination(old: String, key: String) = withContext(Dispatchers.IO) {
+        control.withLock { migrateTakeTag(tagFile, old, key) }
+    }
+
     fun pause() = command {
         if ((_state.value as? DictationState.Recording)?.paused != false) return@command
         stopCapture()
@@ -255,7 +259,7 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
                 _state.value = DictationState.Failed("No speech was recognized in this recording.", length)
                 return
             }
-            onText(runCatching { tagFile.readText() }.getOrDefault(""), text)
+            onText(tagFile.readText(), text)
             clear()
             _state.value = DictationState.Idle
         } catch (e: CancellationException) {
@@ -297,4 +301,11 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
         /** Ten minutes: long enough for a spoken brief, short enough to transcribe in a couple of minutes. */
         const val MAX_SECONDS = 600
     }
+}
+
+internal fun migrateTakeTag(file: File, old: String, key: String) {
+    if (!file.isFile || file.readText() != old) return
+    val replacement = File(file.parentFile, "take.tag.new")
+    replacement.writeText(key)
+    java.nio.file.Files.move(replacement.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
 }
