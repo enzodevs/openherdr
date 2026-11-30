@@ -239,6 +239,29 @@ class ConnectionManagerTest {
     }
 
     @Test
+    fun standaloneDiscoveryWaitsForDelayedCoreWarning() {
+        val tui = FakeHerdr().link()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val link = object : HerdrLink by tui {
+            override fun coreOpeners(explicit: String?): List<StreamOpener> {
+                require(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                return listOf(StreamOpener { throw SocketUnavailable("/configured", java.io.IOException(), configured = true) })
+            }
+        }
+        val m = manager({ link })
+        m.connect(profile)
+        try {
+            val first = waitFor("TUI ready", { m.snapshot.value }) { it.loaded }
+            assertEquals(setOf(BackendKind.Tui), first.probed)
+        } finally {
+            release.countDown()
+        }
+        val settled = waitFor("both probes finished", { m.snapshot.value }) { it.probed == BackendKind.entries.toSet() }
+        assertTrue(settled.warnings.single().contains("/configured"))
+        assertEquals(BackendKind.Tui, settled.backends.single().kind)
+    }
+
+    @Test
     fun absentCoreReusesDiscoveryAndLeavesRevisionStable() {
         val tui = FakeHerdr().link()
         val metadata = AtomicInteger()

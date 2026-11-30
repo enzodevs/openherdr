@@ -147,13 +147,13 @@ class SshHerdrIntegrationTest {
         val manager = ConnectionManager(scope, { p -> SshSession.connect(p.target, identity, pins) }, pins, { _, _ -> })
         try {
             manager.connect(profile.copy(herdrSession = "absent"))
-            val coreOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded } }
+            val coreOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded && it.probed == BackendKind.entries.toSet() } }
             assertEquals(expectedCore, coreOnly.backends.single().instance)
             assertTrue(coreOnly.warnings.isEmpty())
             manager.connect(profile.copy(coreSocketPath = File(stateDir,"absent.sock").absolutePath))
-            val tuiOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded } }
+            val tuiOnly = withTimeout(10_000) { manager.snapshot.first { it.loaded && it.probed == BackendKind.entries.toSet() } }
             assertEquals(BackendKind.Tui, tuiOnly.backends.single().kind)
-            assertTrue(tuiOnly.warnings.isEmpty())
+            assertTrue(tuiOnly.warnings.single().contains(File(stateDir, "absent.sock").absolutePath))
         } finally {
             manager.disconnect()
             scope.cancel()
