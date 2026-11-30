@@ -268,7 +268,10 @@ fun AgentScreen(
                 expanded = false
                 delay(250)
                 reload()
-            }.onFailure { snackbar.showSnackbar("Not sent, your text is still here. ${it.message ?: ""}".trim()) }
+            }.onFailure {
+                snackbar.showSnackbar(if (it is dev.cambraia.openherdr.protocol.SubmissionUncertain) it.message.orEmpty()
+                    else "Could not send. Your draft is saved. ${it.message.orEmpty()}".trim())
+            }
         }
     }
 

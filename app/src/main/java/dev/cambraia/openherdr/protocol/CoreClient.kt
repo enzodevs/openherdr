@@ -7,6 +7,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
@@ -56,14 +61,20 @@ object CoreProtocol {
     }
 }
 
-class CoreClient(private val opener: StreamOpener, private val io: CoroutineDispatcher = Dispatchers.IO) {
+class SubmissionUncertain(cause: Throwable) :
+    IOException("Delivery is uncertain. Check the terminal before sending again. Your draft is saved.", cause)
+
+class CoreClient(private val opener: StreamOpener, private val io: CoroutineDispatcher = Dispatchers.IO,
+                 private val rpcTimeoutMillis: Long = 30_000) {
     private val ids = AtomicLong()
     @Volatile private var instance: String? = null
     private val generation = buildJsonObject { put("generation", 1) }
 
-    private fun exchange(stream: SocketStream, reader: java.io.BufferedReader, method: String, params: JsonObject): JsonObject {
+    private fun exchange(stream: SocketStream, reader: java.io.BufferedReader, method: String, params: JsonObject, writing: AtomicBoolean? = null): JsonObject {
         val id = ids.incrementAndGet()
-        stream.output.write(CoreProtocol.request(id, method, params).toByteArray())
+        val request = CoreProtocol.request(id, method, params).toByteArray()
+        writing?.set(true)
+        stream.output.write(request)
         stream.output.flush()
         return CoreProtocol.result(reader.readLine(), id)
     }
@@ -90,11 +101,33 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         if (identify(stream, reader) != expected) throw IOException("Core instance changed")
     }
 
-    private suspend fun call(method: String, params: JsonObject = buildJsonObject {}): JsonObject = runInterruptible(io) {
-        opener.open().use { stream ->
-            val reader = stream.input.bufferedReader()
-            checkInstance(stream, reader)
-            exchange(stream, reader, method, params)
+    private suspend fun call(method: String, params: JsonObject = buildJsonObject {}, submission: Boolean = false): JsonObject {
+        val writing = if (submission) AtomicBoolean(false) else null
+        try {
+            return withTimeoutOrNull(rpcTimeoutMillis) {
+                withContext(io) {
+                    suspendCancellableCoroutine { reply ->
+                        opener.open().use { stream ->
+                            reply.invokeOnCancellation { stream.close() }
+                            if (reply.isActive) {
+                                reply.resumeWith(runCatching {
+                                    val reader = stream.input.bufferedReader()
+                                    checkInstance(stream, reader)
+                                    reply.context.ensureActive()
+                                    exchange(stream, reader, method, params, writing)
+                                })
+                            }
+                        }
+                    }
+                }
+            } ?: throw IOException("Timed out waiting for $method")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HerdrException) {
+            throw e
+        } catch (e: Exception) {
+            if (writing?.get() == true) throw SubmissionUncertain(e)
+            throw e
         }
     }
 
@@ -115,8 +148,8 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
     }
 
     suspend fun submit(address: String, text: String) {
-        if (text.isEmpty()) keys(address, listOf("enter"))
-        else call("terminal.send", terminal(address) { put("text", text) })
+        if (text.isEmpty()) call("terminal.keys", terminal(address) { putJsonArray("keys") { add("enter") } }, submission = true)
+        else call("terminal.send", terminal(address) { put("text", text) }, submission = true)
     }
 
     suspend fun keys(address: String, keys: List<String>) {

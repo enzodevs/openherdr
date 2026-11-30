@@ -56,6 +56,29 @@ class CoreClientTest {
         assertEquals("terminal.kill", messages(writes.last()).last().string("method"))
     }
 
+    @Test(timeout = 5000) fun stalledRpcClosesChannelAndWrittenSubmissionIsUncertain() {
+        val writes = mutableListOf<ByteArrayOutputStream>()
+        val closed = java.util.concurrent.atomic.AtomicInteger()
+        val client = CoreClient(StreamOpener {
+            val input = dev.cambraia.openherdr.ssh.QueueInputStream()
+            val replyId = listOf(1, 2, 4)[writes.size]
+            input.sink.write(captured("discovery", replyId, 1).toByteArray())
+            object : SocketStream {
+                override val input = input
+                override val output = ByteArrayOutputStream().also { writes.add(it) }
+                override fun close() { input.close(); closed.incrementAndGet() }
+            }
+        }, rpcTimeoutMillis = 200)
+        runBlocking { client.hello() }
+        val stalled = assertThrows(IOException::class.java) { runBlocking { client.list() } }
+        assertTrue(stalled.message.orEmpty().contains("Timed out"))
+        assertFalse(stalled is SubmissionUncertain)
+        assertThrows(SubmissionUncertain::class.java) { runBlocking { client.submit("t1", "draft") } }
+        assertEquals(listOf("hello", "terminal.send"), messages(writes.last()).map { it.string("method") })
+        assertEquals(3, writes.size)
+        assertTrue(closed.get() >= 3)
+    }
+
     @Test fun replacingSocketCannotDeliverCloseToAnotherInstance() {
         val writes = mutableListOf<ByteArrayOutputStream>()
         val client = CoreClient(opener(listOf(hello(1,"first"), hello(2,"replacement")), writes), Dispatchers.Unconfined)
