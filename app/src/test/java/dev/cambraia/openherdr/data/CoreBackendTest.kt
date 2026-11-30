@@ -65,6 +65,27 @@ class CoreBackendTest {
         assertTrue(snapshot.warnings.single().contains("node"))
     }
 
+    @Test fun duplicateLayoutIdsFallBackWithUniqueBoardKeys() {
+        val space = doc.objects("spaces").single()
+        val tab = space.objects("tabs").single()
+        val duplicateTabs = JsonObject(space + ("tabs" to JsonArray(listOf(tab, tab))))
+        val remote = terminals.map { JsonObject(it + ("address" to JsonPrimitive("node/" + it.string("address")))) }
+        for (spaces in listOf(listOf(space, space), listOf(duplicateTabs))) {
+            val malformed = buildJsonObject { put("spaces", JsonArray(spaces)) }
+            val id = BackendId("p", BackendKind.Core, "core")
+            val snap = CoreTopology().join(terminals + remote, mapOf(null to doc, "node" to malformed)).qualified(id)
+            assertTrue(snap.warnings.single().contains("Layout on node: Duplicate"))
+            val tree = Topology.build(snap)
+            val unplaced = tree.single { it.workspace.id == id.key("space", "unplaced") }
+            assertTrue(remote.all { record -> unplaced.panes.any { it.id == id.key("pane", record.string("address")!!) } })
+            assertEquals(1, snap.shellTargets.size)
+            val keys = tree.flatMap { ws -> listOf("ws-${ws.workspace.id}") + ws.tabs.flatMap { t ->
+                listOf("tab-${t.tab.id}") + t.panes.map { it.id }
+            } }
+            assertEquals(keys.distinct(), keys)
+        }
+    }
+
     @Test fun sharedTurnAndLocalFallbackProduceDesktopAlerts() {
         val fixture = terminals.last()
         val projection = CoreTopology()

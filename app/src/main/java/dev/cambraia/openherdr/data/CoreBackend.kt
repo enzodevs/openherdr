@@ -95,8 +95,10 @@ internal class CoreTopology {
     }
 
     private fun decodeLayout(machine: String?, document: JsonObject, offset: Int) = Layout().apply {
+        val spaceIds = mutableSetOf<String>()
         for (space in document.getValue("spaces").jsonArray.map { it.jsonObject }) {
             val spaceId = requireNotNull(space.string("id")) { "Missing space ID" }
+            require(spaceIds.add(spaceId)) { "Duplicate space ID $spaceId" }
             val key = "${escapeId(machine.orEmpty())}/${escapeId(spaceId)}"
             val name = space.string("name")?.ifBlank { null }
                 ?: space.string("folder")?.substringAfterLast('/')?.ifBlank { null }
@@ -105,6 +107,7 @@ internal class CoreTopology {
             for ((index, tab) in space.getValue("tabs").jsonArray.map { it.jsonObject }.withIndex()) {
                 val tabId = requireNotNull(tab.string("id")) { "Missing tab ID" }
                 val tabKey = "$key/${escapeId(tabId)}"
+                require(tabKey !in targets) { "Duplicate tab ID $tabId in space $spaceId" }
                 tabs += TabInfo(tabKey, key, index + 1, tab.string("name").orEmpty())
                 targets[tabKey] = ShellTarget(machine, spaceId, tabId)
                 fun visit(node: JsonObject) {
