@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import dev.cambraia.openherdr.data.TabNode
 import dev.cambraia.openherdr.data.Topology
 import dev.cambraia.openherdr.data.WorkspaceNode
+import dev.cambraia.openherdr.data.PendingCreate
 import dev.cambraia.openherdr.data.GroupClosePlan
 import dev.cambraia.openherdr.data.CreateObject
 import dev.cambraia.openherdr.data.BackendId
@@ -55,6 +56,9 @@ import dev.cambraia.openherdr.protocol.AgentStatus
 
 /** Server-side changes the tree can make; each suspends until herdr has answered. */
 interface TreeActions {
+    suspend fun pendingCreates(profile: String): List<PendingCreate>
+    suspend fun resolvePendingCreate(backend: BackendId, requestId: String): String
+    suspend fun abandonPendingCreate(requestId: String)
     /** Returns the new workspace's first pane. */
     suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?): String
     suspend fun createShell(backend: BackendId, tabId: String, command: String?): String
