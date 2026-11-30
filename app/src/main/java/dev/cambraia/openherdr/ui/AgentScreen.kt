@@ -99,6 +99,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -154,8 +156,13 @@ private val QuickKeys = listOf(
 private sealed interface ChatState {
     data object Loading : ChatState
     data class Unavailable(val reason: String) : ChatState
-    data class Ready(val items: List<ChatItem>) : ChatState
+    data class Ready(val items: List<ChatItem>, val loaded: LoadedTurn?) : ChatState
 }
+
+internal data class LoadedTurn(val pane: String, val turn: Long)
+
+internal fun LoadedTurn?.visibleTurn(openPane: String, current: Long?, resumed: Boolean): Long? =
+    this?.turn?.takeIf { resumed && pane == openPane && it == current }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -190,6 +197,8 @@ fun AgentScreen(
     val blocked = agent?.status == AgentStatus.Blocked
 
     var output by remember { mutableStateOf("") }
+    var outputTurn by remember { mutableStateOf<LoadedTurn?>(null) }
+    val latestTurn by rememberUpdatedState(turn)
     var chat by remember { mutableStateOf<ChatState>(ChatState.Loading) }
     // The draft lives outside the screen: it outlasts navigation, a lost link and the process.
     val draft = drafts[draftKey]
@@ -211,8 +220,12 @@ fun AgentScreen(
 
     suspend fun reload() {
         if (!online) return
+        val requestedTurn = latestTurn
         runCatching { read(paneId) }
-            .onSuccess { output = it.text.trimEnd() }
+            .onSuccess {
+                output = it.text.trimEnd()
+                outputTurn = requestedTurn?.let { n -> LoadedTurn(it.paneId, n) }
+            }
             .onFailure { snackbar.showSnackbar(it.message ?: "Could not read output") }
     }
 
@@ -329,10 +342,17 @@ fun AgentScreen(
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.GetContent(), ::attach)
 
     LaunchedEffect(Unit) { dictation.refresh() }
-    LaunchedEffect(paneId, turn, online) {
-        if (online && turn != null) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            try { onSeen(turn) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Could not mark seen") }
+    @Composable fun Acknowledge(loaded: LoadedTurn?) {
+        LaunchedEffect(paneId, loaded, turn, online) {
+            if (!online || loaded == null) return@LaunchedEffect
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                withFrameNanos { } // the successful read has entered the visible composition
+                val presented = loaded.visibleTurn(paneId, latestTurn, lifecycle.currentState == Lifecycle.State.RESUMED)
+                if (presented != null) {
+                    try { onSeen(presented) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { snackbar.showSnackbar(e.message ?: "Could not mark seen") }
+                }
+            }
         }
     }
 
@@ -355,8 +375,8 @@ fun AgentScreen(
 
     // Conversation: located from the session herdr reports, then followed as the file grows.
     val session = agent?.session
-    LaunchedEffect(paneId, session, chatCapable) {
-        if (!chatCapable) return@LaunchedEffect
+    LaunchedEffect(paneId, session, chatCapable, online) {
+        if (!chatCapable || !online) return@LaunchedEffect
         if (session == null) {
             chat = ChatState.Unavailable("herdr has not reported this agent's session yet. Install the herdr integration for it, e.g. herdr integration install claude, then restart the agent.")
             return@LaunchedEffect
@@ -381,8 +401,9 @@ fun AgentScreen(
                     }
                 }
                 feed?.let { live ->
+                    val requestedTurn = latestTurn
                     withContext(Dispatchers.IO) { runCatching { live.poll() } }
-                        .onSuccess { items -> items?.let { chat = ChatState.Ready(it) } }
+                        .onSuccess { items -> items?.let { chat = ChatState.Ready(it, requestedTurn?.let { n -> LoadedTurn(paneId, n) }) } }
                 }
                 delay(1_200)
             }
@@ -412,9 +433,11 @@ fun AgentScreen(
                     label = "mode",
                 ) { chatMode ->
                     if (chatMode) {
-                        ChatView(chat, answered, onAnswer = ::answer, onOpenTerminal = { mode = 1 }, sent = sent, working = agent?.status == AgentStatus.Working)
+                        ChatView(chat, answered, onAnswer = ::answer, onOpenTerminal = { mode = 1 }, sent = sent, working = agent?.status == AgentStatus.Working) {
+                            if (showChat) Acknowledge(it)
+                        }
                     } else {
-                        TerminalView(output, backend.ansi)
+                        TerminalView(output, backend.ansi) { if (!showChat) Acknowledge(outputTurn) }
                     }
                 }
             }
@@ -547,6 +570,7 @@ private fun ChatView(
     onOpenTerminal: () -> Unit,
     sent: Int,
     working: Boolean,
+    presented: @Composable (LoadedTurn?) -> Unit,
 ) {
     when (state) {
         ChatState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
@@ -558,6 +582,10 @@ private fun ChatView(
         is ChatState.Ready -> {
             val items = state.items
             val list = rememberLazyListState()
+            val lastItem = items.lastOrNull()
+            if (lastItem != null && lastItem !is ChatItem.User && list.layoutInfo.visibleItemsInfo.any { it.key == lastItem.key }) {
+                presented(state.loaded)
+            }
             // The chat follows its end until the user scrolls away from it, and again once they come
             // back or send something. Judged when a scroll settles, not when content arrives: the
             // keyboard opening or a long reply would otherwise look like "the user scrolled up".
@@ -857,8 +885,9 @@ private fun OptionRow(number: Int, option: ChatItem.Option, enabled: Boolean, on
 }
 
 @Composable
-private fun TerminalView(output: String, ansi: Boolean) {
+private fun TerminalView(output: String, ansi: Boolean, presented: @Composable () -> Unit) {
     val scroll = rememberScrollState()
+    if (output.isNotEmpty() && scroll.value == scroll.maxValue) presented()
     LaunchedEffect(output) {
         if (scroll.maxValue - scroll.value < 400) scroll.animateScrollTo(scroll.maxValue)
     }
