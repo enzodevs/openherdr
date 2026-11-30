@@ -14,6 +14,7 @@ internal fun escapeId(value: String): String = URLEncoder.encode(value, "UTF-8")
 internal fun unescapeId(value: String): String = URLDecoder.decode(value, "UTF-8")
 
 /** Screen, notification and draft IDs round-trip without assigning meaning to a server's ID syntax. */
+@kotlinx.serialization.Serializable
 data class BackendId(val profile: String, val kind: BackendKind, val instance: String) {
     fun key(type: String, raw: String) = listOf(escapeId(profile), kind.name, escapeId(instance), type, escapeId(raw)).joinToString("/")
     companion object {

@@ -55,6 +55,15 @@ class CoreBackendTest {
         assertEquals("node", snapshot.shellTargets.getValue(tree.last().tabs.single().tab.id).machine)
     }
 
+    @Test fun recoveryAliasLeavesShellCaptionAvailableToTheDesktop() {
+        val request = "a93663fd-d6dc-42dd-8bd6-3c2a4486efad"
+        val base = terminals.first() + ("labels" to buildJsonObject { put("openherdr.create", request) })
+        fun pane(name: String) = CoreTopology().join(listOf(JsonObject(base + ("name" to JsonPrimitive(name)))),
+            emptyMap()).panes.single()
+        assertNull(pane(request.replace("-", "")).label)
+        assertEquals("reviewer", pane("reviewer").label)
+    }
+
     @Test fun malformedMachineLayoutKeepsItsTerminalsUnplaced() {
         val remote = terminals.map { JsonObject(it + ("address" to JsonPrimitive("node/" + it.string("address")))) }
         val broken = buildJsonObject { put("spaces", JsonArray(doc.objects("spaces") + buildJsonObject { put("id", "bad"); put("tabs", JsonArray(listOf(JsonNull))) })) }

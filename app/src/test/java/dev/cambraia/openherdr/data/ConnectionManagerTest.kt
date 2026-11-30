@@ -131,6 +131,24 @@ class ConnectionManagerTest {
         }.also { assertTrue(what, done(it)) }
     }
 
+    @Test fun staleCreateDestinationCannotFallBackToConnectedTui() {
+        val herdr = FakeHerdr()
+        val manager = manager({ herdr.link() })
+        manager.connect(profile)
+        val tui = waitFor("loaded", { manager.snapshot.value }) { it.loaded }.backends.single()
+        for (missing in listOf(tui.copy(instance = "old socket"), tui.copy(kind = BackendKind.Core))) {
+            val create = assertThrows(java.io.IOException::class.java) {
+                runBlocking { manager.createWorkspace(missing, null, null, "old command") }
+            }
+            assertTrue(create.message.orEmpty().contains("instance is disconnected"))
+            val resolve = assertThrows(java.io.IOException::class.java) {
+                runBlocking { manager.resolvePendingCreate(missing, "old request") }
+            }
+            assertTrue(resolve.message.orEmpty().contains("instance is disconnected"))
+        }
+        assertTrue(herdr.methods.none { it.startsWith("workspace.create") || it.startsWith("pane.send") })
+    }
+
     @Test
     fun `unknown host waits for trust, then pins and connects`() {
         val herdr = FakeHerdr()

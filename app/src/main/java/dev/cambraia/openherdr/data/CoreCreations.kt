@@ -16,26 +16,45 @@ data class SpaceTarget(val machine: String?, val space: String)
 enum class CreateObject { Workspace, Tab, Shell, SplitPane }
 
 @Serializable
-private data class PendingCreate(
+data class PendingCreate(
+    val requestId: String,
+    val backend: BackendId,
+    val kind: CreateObject,
     val target: ShellTarget,
-    val request: String,
-    val pane: String,
-    val label: String,
     val folder: String,
     val command: String?,
     val commandAttempted: Boolean = false,
+    // Older launches have a request label but no directly addressable alias.
+    internal val terminalName: String? = null,
 )
 
 private val desktopRandom = java.security.SecureRandom()
 private fun desktopId(prefix: String) = prefix + UUID(desktopRandom.nextLong(), desktopRandom.nextLong()).toString().replace("-", "")
 
-/** Bound a retry to the original parent, backend instance and request, even after rediscovery. */
 internal class CoreCreations(file: File? = null) {
     private val lock = Mutex()
     private val journal = file?.let(::AtomicFile)
     private val pending: MutableMap<String, PendingCreate> by lazy {
         val bytes = try { journal?.readFully() } catch (_: FileNotFoundException) { null }
-        bytes?.let { Json.decodeFromString(it.decodeToString()) } ?: mutableMapOf()
+        val records = bytes?.let { Json.parseToJsonElement(it.decodeToString()).jsonObject }.orEmpty()
+        val requests = mutableMapOf<String, PendingCreate>()
+        for ((key, value) in records) {
+            val request = if ('/' in key) {
+                val (backend, parent) = BackendId.parse(key, "create")
+                val old = value.jsonObject
+                PendingCreate(
+                    requestId = old.getValue("request").jsonPrimitive.content,
+                    backend = backend,
+                    kind = CreateObject.valueOf(parent.substringBefore('/')),
+                    target = Json.decodeFromJsonElement(old.getValue("target")),
+                    folder = old.getValue("folder").jsonPrimitive.content,
+                    command = old["command"]?.jsonPrimitive?.contentOrNull,
+                    commandAttempted = old["commandAttempted"]?.jsonPrimitive?.boolean ?: false,
+                )
+            } else Json.decodeFromJsonElement<PendingCreate>(value).also { require(it.requestId == key) }
+            require(requests.put(request.requestId, request) == null) { "Duplicate pending request ID" }
+        }
+        requests
     }
 
     private fun save(key: String, value: PendingCreate?) {
@@ -57,114 +76,105 @@ internal class CoreCreations(file: File? = null) {
         pending.putAll(next)
     }
 
-    suspend fun workspace(backend: CoreBackend, label: String?, folder: String?, command: String?) =
-        create(backend, CreateObject.Workspace, null, null, null, label, folder, command)
+    suspend fun pendingCreates(profile: String) = lock.withLock { pending.values.filter { it.backend.profile == profile } }
 
-    suspend fun tab(backend: CoreBackend, parent: SpaceTarget, label: String?, command: String?) =
-        create(backend, CreateObject.Tab, parent.machine, parent.space, null, label, null, command)
+    suspend fun abandon(requestId: String) = lock.withLock {
+        require(requestId in pending) { "Create request is no longer pending" }
+        save(requestId, null)
+    }
+
+    suspend fun workspace(backend: CoreBackend, folder: String?, command: String?) =
+        create(backend, CreateObject.Workspace, null, null, null, folder, command)
+
+    suspend fun tab(backend: CoreBackend, parent: SpaceTarget, command: String?) =
+        create(backend, CreateObject.Tab, parent.machine, parent.space, null, null, command)
 
     suspend fun shell(backend: CoreBackend, parent: ShellTarget, command: String? = null) =
-        create(backend, CreateObject.Shell, parent.machine, parent.space, parent.tab, null, null, command)
+        create(backend, CreateObject.Shell, parent.machine, parent.space, parent.tab, null, command)
 
     private suspend fun create(backend: CoreBackend, kind: CreateObject, machine: String?, space: String?, tab: String?,
-                               label: String?, folder: String?, command: String?): String = lock.withLock {
-        val key = backend.id.key("create", listOf(kind.name, machine, space, tab).joinToString("/") { escapeId(it.orEmpty()) })
-        val client = backend.client
-        val previous = pending[key]
-        val operation: PendingCreate
-        val address: String
-        if (previous != null) {
-            operation = previous
-            val record = try {
-                client.findCreation(machine, previous.request)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw CreationUncertain(e)
-            }
-            if (record != null && record.string("state") !in setOf("live", "finished"))
-                throw CreationUncertain(IOException("Unknown state for the previous terminal"))
-            if (record == null || record.string("state") == "finished") {
-                save(key, null)
-                throw IOException("Checked the previous request. Its shell is no longer live. Confirm to create again.")
-            }
-            address = requireNotNull(record.string("address"))
-        } else {
-            val document = client.layout(machine)
-            // Existing-tab shell creation relies on labels alone and needs no desktop layout write.
-            val spaces = if (kind == CreateObject.Shell) document?.objects("spaces").orEmpty()
-                else CoreLayout.decode(document).spaces
-            val target = ShellTarget(machine, space ?: desktopId("sp"), tab ?: desktopId("tb"))
-            val parent = space?.let { requireNotNull(spaces.singleOrNull { group -> group.string("id") == it }) { "Space is no longer available" } }
-            require(tab == null || parent?.objects("tabs")?.count { it.string("id") == tab } == 1) { "Tab is no longer available" }
-            operation = PendingCreate(target, UUID.randomUUID().toString(), desktopId("p"), label.orEmpty(),
-                folder ?: parent?.string("folder").orEmpty(), command?.takeUnless { it.isBlank() })
-            save(key, operation)
-            address = try {
-                client.run(target.space, target.tab, machine, operation.folder, operation.request)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: CreationUncertain) {
-                throw e
-            } catch (e: Exception) {
-                save(key, null) // definite rejection, or no mutation reached the socket
-                throw e
-            }
+                               folder: String?, command: String?): String = lock.withLock {
+        val parent = space?.let { id ->
+            backend.client.layout(machine)?.objects("spaces")?.singleOrNull { it.string("id") == id }
+                ?: throw IOException("Space is no longer available")
         }
+        require(tab == null || parent?.objects("tabs")?.count { it.string("id") == tab } == 1) { "Tab is no longer available" }
+        val cwd = folder ?: parent?.string("folder").orEmpty()
+        val start = command?.takeUnless { it.isBlank() }
+        // An ordinary retry of identical input must never launch or submit a second time.
+        pending.values.firstOrNull {
+            it.backend == backend.id && it.kind == kind && it.target.machine == machine &&
+                (space == null || it.target.space == space) && (tab == null || it.target.tab == tab) &&
+                it.folder == cwd && it.command == start
+        }?.let { throw CreationUncertain(IOException("Matching create request is pending"), it.requestId) }
 
-        if (kind != CreateObject.Shell) {
-            try {
-                place(client, operation, kind == CreateObject.Workspace, address)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: CreationUncertain) {
-                throw e
-            } catch (e: Exception) {
-                throw IOException("Shell $address exists. Its layout could not be saved: ${e.message}. Retry to finish placement.", e)
-            }
+        val target = ShellTarget(machine, space ?: desktopId("sp"), tab ?: desktopId("tb"))
+        val requestId = UUID.randomUUID().toString()
+        val name = requestId.replace("-", "") // core accepts launch aliases of up to 32 characters
+        val operation = PendingCreate(requestId, backend.id, kind, target, cwd, start, terminalName = name)
+        save(requestId, operation)
+        val address = try {
+            backend.client.run(target.space, target.tab, machine, cwd, requestId, name)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: CreationUncertain) {
+            throw e
+        } catch (e: Exception) {
+            save(requestId, null) // definite rejection, or no mutation reached the socket
+            throw e
         }
-        if (operation.command != null && !operation.commandAttempted) {
-            save(key, operation.copy(commandAttempted = true))
-            try {
-                client.submit(address, operation.command)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // A send may already have reached the program. The next check opens this same shell.
-                throw IOException("Shell $address was created. Check the terminal for the start command. Retry to open it. ${e.message}", e)
-            }
-        }
-        save(key, null)
-        address
+        finish(backend.client, operation, address)
     }
 
-    private suspend fun CoreClient.findCreation(machine: String?, request: String): JsonObject? {
-        val listing = list(all = true)
-        if (machine != null && listing.objects("machines").none {
-            it.string("state") == "connected" && it.string("name") == machine
-        }) throw IOException("Target machine is offline")
-        val matches = listing.getValue("terminals").jsonArray.map { it.jsonObject }.filter {
-            val address = requireNotNull(it.string("address"))
-            address.substringBeforeLast('/', "").ifEmpty { null } == machine &&
-                (it["labels"] as? JsonObject)?.string("openherdr.create") == request
+    suspend fun resolve(backend: CoreBackend, requestId: String): String = lock.withLock {
+        val op = pending[requestId] ?: throw IOException("Create request is no longer pending")
+        require(op.backend == backend.id) { "Create request belongs to another backend instance" }
+        val record = try {
+            val lookup = op.terminalName?.let { name -> op.target.machine?.let { "$it/$name" } ?: name }
+                ?: legacyAddress(backend.client, op)
+            backend.client.get(lookup).also {
+                require(it.matches(op)) { "Destination returned a different terminal" }
+                require(it.string("state") in setOf("live", "finished")) { "Unknown terminal state" }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is HerdrException && e.code == "not_found" && op.terminalName != null) null
+            else throw CreationUncertain(e, requestId)
         }
-        require(matches.size <= 1) { "Multiple terminals matched this request" }
-        return matches.singleOrNull()
+        if (record == null || record.string("state") == "finished") {
+            save(requestId, null)
+            throw IOException("The requested shell is no longer live. Confirm a new create to start another.")
+        }
+        finish(backend.client, op, requireNotNull(record.string("address")))
     }
 
-    private suspend fun place(client: CoreClient, op: PendingCreate, newSpace: Boolean, address: String) {
-        repeat(8) {
-            val revision = client.layoutRevision(op.target.machine)
-            val layout = CoreLayout.decode(revision.value)
-            val updated = layout.place(op.target, newSpace, op.label, op.folder, op.pane, address)
-            if (updated == layout.document) return
+    private fun JsonObject.matches(op: PendingCreate): Boolean {
+        val address = string("address") ?: return false
+        return address.substringAfterLast('/').isNotBlank() &&
+            address.substringBeforeLast('/', "").ifEmpty { null } == op.target.machine &&
+            (get("labels") as? JsonObject)?.string("openherdr.create") == op.requestId
+    }
+
+    // Old launches have no alias. A list can supply a candidate for a direct check,
+    // but an omitted forwarded machine cannot establish absence.
+    private suspend fun legacyAddress(client: CoreClient, op: PendingCreate): String {
+        val matches = client.list(all = true).objects("terminals").filter { it.matches(op) }
+        return matches.singleOrNull()?.string("address") ?: throw IOException("Could not locate the original terminal")
+    }
+
+    private suspend fun finish(client: CoreClient, op: PendingCreate, address: String): String {
+        if (op.command != null && !op.commandAttempted) {
+            save(op.requestId, op.copy(commandAttempted = true))
             try {
-                client.setLayout(op.target.machine, revision.version, updated)
-                return
-            } catch (e: HerdrException) {
-                if (e.code != "conflict") throw e
+                client.submit(address, op.command)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw CreationUncertain(IOException("Check shell $address for the start command", e), op.requestId)
             }
         }
-        throw IOException("Desktop layout is changing repeatedly")
+        save(op.requestId, null)
+        return address
     }
 }

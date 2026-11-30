@@ -15,6 +15,12 @@ data class ShellTarget(val machine: String?, val space: String, val tab: String)
 class ClosePlanChanged(val affected: Map<String, String>) :
     java.io.IOException("The affected terminals changed. Review the list and confirm again.")
 
+// Core needs a launch alias for direct recovery. A phone-generated alias is not a pane caption.
+private fun JsonObject.displayName(): String? {
+    val request = (get("labels") as? JsonObject)?.string("openherdr.create")
+    return string("name")?.takeUnless { it == request?.replace("-", "") }
+}
+
 internal fun affectedTerminals(address: String, records: List<JsonObject>): Map<String, String> {
     val live = records.filter { it.string("state") == "live" }.associateBy { requireNotNull(it.string("address")) }
     require(address in live) { "Terminal is no longer running" }
@@ -30,7 +36,7 @@ internal fun affectedTerminals(address: String, records: List<JsonObject>): Map<
         if (id in affected) continue
         val record = live.getValue(id)
         val foreground = record["foreground"] as? JsonObject
-        affected[id] = listOfNotNull(id, record.string("name"), record.string("title"),
+        affected[id] = listOfNotNull(id, record.displayName(), record.string("title"),
             foreground?.string("name"), record.string("cwd")).filter { it.isNotBlank() }.distinct().joinToString(" · ")
         children[id].orEmpty().forEach { pending.add(it.string("address")!!) }
     }
@@ -45,7 +51,7 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
         val warnings = mutableListOf<String>()
         val docs = (listOf(null) + machines).associateWith { machine ->
             try {
-                client.layout(machine) ?: CoreLayout(null).document
+                client.layout(machine) ?: JsonObject(emptyMap())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -54,10 +60,9 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
             }
         }
         val snapshot = topology.join(list.objects("terminals"), docs, warnings)
-        val groupCreate = client.canStartShell && client.canWriteLayout
         return snapshot.copy(
-            coreCanCreateSpace = groupCreate && snapshot.coreCanCreateSpace,
-            spaceTargets = if (groupCreate) snapshot.spaceTargets else emptyMap(),
+            coreCanCreateSpace = client.canStartShell && snapshot.coreCanCreateSpace,
+            spaceTargets = if (client.canStartShell) snapshot.spaceTargets else emptyMap(),
             shellTargets = if (client.canStartShell) snapshot.shellTargets else emptyMap(),
         )
     }
@@ -91,6 +96,7 @@ internal class CoreTopology {
     private class Layout {
         val spaces = mutableListOf<Workspace>()
         val tabs = mutableListOf<TabInfo>()
+        val spaceTargets = mutableMapOf<String, SpaceTarget>()
         val targets = mutableMapOf<String, ShellTarget>()
         val places = mutableMapOf<String, Place>()
     }
@@ -101,6 +107,7 @@ internal class CoreTopology {
             val spaceId = requireNotNull(space.string("id")) { "Missing space ID" }
             require(spaceIds.add(spaceId)) { "Duplicate space ID $spaceId" }
             val key = "${escapeId(machine.orEmpty())}/${escapeId(spaceId)}"
+            spaceTargets[key] = SpaceTarget(machine, spaceId)
             val name = space.string("name")?.ifBlank { null }
                 ?: space.string("folder")?.substringAfterLast('/')?.ifBlank { null }
                 ?: spaceId
@@ -144,14 +151,8 @@ internal class CoreTopology {
             spaces += layout.spaces
             tabs += layout.tabs
             targets += layout.targets
-            try {
-                val editable = CoreLayout.decode(doc)
-                if (machine == null) canCreateSpace = true
-                for ((ws, space) in layout.spaces.zip(editable.spaces))
-                    spaceTargets[ws.id] = SpaceTarget(machine, requireNotNull(space.string("id")))
-            } catch (e: IllegalArgumentException) {
-                warnings += "Layout on ${machine ?: "core"}: ${e.message}"
-            }
+            if (machine == null) canCreateSpace = true
+            spaceTargets += layout.spaceTargets
             places += layout.places
         }
         val panes = mutableListOf<Pane>()
@@ -182,7 +183,7 @@ internal class CoreTopology {
             val turn = record.string("turn")?.toLongOrNull() ?: 0
             val status = status(address, word, turn, labels?.string("herdr.seen")?.toLongOrNull()?.takeIf { it >= 0 })
             val title = record.string("title")?.ifBlank { null }
-            val pane = Pane(address, place.space, place.tab, app, status, place.title ?: record.string("name"), title,
+            val pane = Pane(address, place.space, place.tab, app, status, place.title ?: record.displayName(), title,
                 record.string("cwd"), fg?.string("cwd"))
             panes += pane
             if (app != null) {

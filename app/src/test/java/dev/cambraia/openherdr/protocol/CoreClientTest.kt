@@ -42,10 +42,10 @@ class CoreClientTest {
     @Test fun coreCreateCapabilitiesComeFromHello() = runBlocking {
         val full = CoreClient(opener(listOf(captured("discovery", 1, 1)), mutableListOf()))
         full.hello()
-        assertTrue(full.canStartShell && full.canWriteLayout)
+        assertTrue(full.canStartShell)
         val limited = CoreClient(opener(listOf(hello(1, "older")), mutableListOf()))
         limited.hello()
-        assertFalse(limited.canStartShell || limited.canWriteLayout)
+        assertFalse(limited.canStartShell)
     }
 
     @Test fun dependentCloseRequiresConfirmationOfChangedDescendants() = runBlocking {
@@ -132,7 +132,7 @@ class CoreClientTest {
     @Test(timeout = 5000) fun withheldRunReplyReconcilesOriginalShellBeforeAnotherCreate() = runBlocking {
         val calls = mutableListOf<String>()
         var acceptedLabels: JsonObject? = null
-        var listingAvailable = false
+        var lookupAvailable = false
         val open = StreamOpener {
             val replies = dev.cambraia.openherdr.ssh.QueueInputStream()
             object : SocketStream {
@@ -151,11 +151,11 @@ class CoreClientTest {
                                 acceptedLabels = rpc.getValue("params").jsonObject.getValue("labels").jsonObject
                                 return // core accepted the run, but its acknowledgement never arrives
                             }
-                            "terminal.list" -> {
-                                if (!listingAvailable) { replies.close(); return }
+                            "terminal.get" -> {
+                                if (!lookupAvailable) { replies.close(); return }
                                 val list = CoreProtocol.result(captured("terminals", id, 3), id.toLong())
                                 val shell = JsonObject(list.objects("terminals").first() + ("labels" to acceptedLabels!!))
-                                result(id, JsonObject(list + ("terminals" to JsonArray(listOf(shell)))).toString())
+                                result(id, shell.toString())
                             }
                             else -> error(method)
                         }
@@ -170,10 +170,11 @@ class CoreClientTest {
         val creates = CoreCreations()
         val tab = ShellTarget(null, "sp1", "tb1")
         assertThrows(CreationUncertain::class.java) { runBlocking { creates.shell(CoreBackend(id, client), tab) } }
-        assertThrows(CreationUncertain::class.java) { runBlocking { creates.shell(CoreBackend(id, client), tab) } }
-        listingAvailable = true
-        assertEquals("t1", creates.shell(CoreBackend(id, client), tab))
-        assertEquals(listOf("doc.get", "terminal.run", "terminal.list", "terminal.list"), calls.filter { it != "hello" })
+        val pending = creates.pendingCreates(id.profile).single()
+        assertThrows(CreationUncertain::class.java) { runBlocking { creates.resolve(CoreBackend(id, client), pending.requestId) } }
+        lookupAvailable = true
+        assertEquals("t1", creates.resolve(CoreBackend(id, client), pending.requestId))
+        assertEquals(listOf("doc.get", "terminal.run", "terminal.get", "terminal.get"), calls.filter { it != "hello" })
     }
 
     @Test fun replacingSocketCannotDeliverCloseToAnotherInstance() {

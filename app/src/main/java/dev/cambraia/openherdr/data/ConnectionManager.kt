@@ -173,8 +173,7 @@ class ConnectionManager(
     @Synchronized
     private fun route(key: String, type: String): Pair<Active, String> {
         val (id, raw) = BackendId.parse(key, type)
-        val current = active[id.kind]?.takeIf { it.backend.id == id } ?: throw IOException("Backend disconnected")
-        return current to raw
+        return connected(id) to raw
     }
 
     suspend fun read(paneId: String, lines: Int? = null): PaneRead {
@@ -248,14 +247,29 @@ class ConnectionManager(
         current.refresh.trySend(Unit)
     }
 
-    suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?): String {
-        val current = synchronized(this) { active[backend.kind]?.takeIf { it.backend.id == backend } }
-            ?: throw IOException("Backend disconnected")
-        val core = current.backend as? CoreBackend
-        return if (core == null) created(current, current.tui().createWorkspace(label, cwd), command)
-        else created(current, withContext(io) { coreCreations.workspace(core, label, cwd ?: current.link.files?.home, command) }, null)
+    @Synchronized
+    private fun connected(id: BackendId) = active[id.kind]?.takeIf { it.backend.id == id }
+        ?: throw IOException("The selected ${id.kind.title} instance is disconnected")
+
+    suspend fun pendingCreates(profile: String): List<PendingCreate> = withContext(io) { coreCreations.pendingCreates(profile) }
+
+    suspend fun resolvePendingCreate(backend: BackendId, requestId: String): String {
+        val current = connected(backend)
+        val core = current.backend as? CoreBackend ?: throw IOException("Pending creates belong to Desktop")
+        return created(current, withContext(io) { coreCreations.resolve(core, requestId) }, null)
     }
 
+    suspend fun abandonPendingCreate(requestId: String) = withContext(io) { coreCreations.abandon(requestId) }
+
+    /** Desktop adopts unnamed groups. Only TUI receives [label]. */
+    suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?): String {
+        val current = connected(backend)
+        val core = current.backend as? CoreBackend
+        return if (core == null) created(current, current.tui().createWorkspace(label, cwd), command)
+        else created(current, withContext(io) { coreCreations.workspace(core, cwd ?: current.link.files?.home, command) }, null)
+    }
+
+    /** Desktop adopts unnamed tabs. Only TUI receives [label]. */
     suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?): String {
         val (current, raw) = route(workspaceId, "space")
         require(current.backend.id == backend) { "Workspace belongs to another backend" }
@@ -263,7 +277,7 @@ class ConnectionManager(
         return if (core == null) created(current, current.tui().createTab(raw, label), command)
         else {
             val parent = snapshot.value.spaceTargets[workspaceId] ?: throw IOException("Space is no longer available")
-            created(current, withContext(io) { coreCreations.tab(core, parent, label, command) }, null)
+            created(current, withContext(io) { coreCreations.tab(core, parent, command) }, null)
         }
     }
 
