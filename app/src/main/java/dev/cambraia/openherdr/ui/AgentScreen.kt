@@ -153,10 +153,16 @@ private val QuickKeys = listOf(
     "⇧Tab" to listOf("shift+tab"), "Space" to listOf("space"), "Esc" to listOf("esc"),
 )
 
-private sealed interface ChatState {
+internal sealed interface ChatState {
     data object Loading : ChatState
     data class Unavailable(val reason: String) : ChatState
     data class Ready(val items: List<ChatItem>, val loaded: LoadedTurn?) : ChatState
+
+    fun update(items: List<ChatItem>, requested: LoadedTurn?): Ready {
+        val previous = this as? Ready
+        val turn = if (previous != null && previous.items.lastOrNull() == items.lastOrNull()) previous.loaded else requested
+        return Ready(items, turn)
+    }
 }
 
 internal data class LoadedTurn(val pane: String, val turn: Long)
@@ -199,7 +205,7 @@ fun AgentScreen(
     var output by remember { mutableStateOf("") }
     var outputTurn by remember { mutableStateOf<LoadedTurn?>(null) }
     val latestTurn by rememberUpdatedState(turn)
-    var chat by remember { mutableStateOf<ChatState>(ChatState.Loading) }
+    var chat by remember(paneId, agent?.session) { mutableStateOf<ChatState>(ChatState.Loading) }
     // The draft lives outside the screen: it outlasts navigation, a lost link and the process.
     val draft = drafts[draftKey]
     var expanded by rememberSaveable(paneId) { mutableStateOf(false) }
@@ -403,7 +409,9 @@ fun AgentScreen(
                 feed?.let { live ->
                     val requestedTurn = latestTurn
                     withContext(Dispatchers.IO) { runCatching { live.poll() } }
-                        .onSuccess { items -> items?.let { chat = ChatState.Ready(it, requestedTurn?.let { n -> LoadedTurn(paneId, n) }) } }
+                        .onSuccess { items ->
+                            if (items != null) chat = chat.update(items, requestedTurn?.let { LoadedTurn(paneId, it) })
+                        }
                 }
                 delay(1_200)
             }
