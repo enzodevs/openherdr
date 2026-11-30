@@ -6,7 +6,9 @@ import com.jcraft.jsch.Identity
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
+import dev.cambraia.openherdr.protocol.StreamOpener
 import dev.cambraia.openherdr.protocol.SocketStream
+import java.io.IOException
 import dev.cambraia.openherdr.data.HerdrLink
 import dev.cambraia.openherdr.transcript.RemoteFiles
 import com.jcraft.jsch.SftpException
@@ -18,6 +20,13 @@ data class SshTarget(val host: String, val port: Int, val user: String, val herd
     val hostId: String
         get() = if (port == 22) host else "[$host]:$port"
 }
+
+class SocketUnavailable(path: String, cause: Throwable) : IOException("Cannot connect to socket $path", cause)
+class ForwardDenied(path: String, cause: Throwable, confirmed: Boolean = true) : IOException(
+    if (confirmed) "SSH server denied socket forwarding to $path"
+    else "SSH forwarding failed for existing socket $path. Check forwarding policy, socket permissions and whether it is listening.",
+    cause,
+)
 
 sealed class SshFailure(message: String, cause: Throwable? = null) : Exception(message, cause) {
     /** First contact: the user must confirm [pin] before we trust this server. */
@@ -41,11 +50,26 @@ sealed class SshFailure(message: String, cause: Throwable? = null) : Exception(m
  */
 class SshSession private constructor(
     private val session: Session,
-    val socketPath: String,
+    override val socketPath: String,
     private val homeDir: String,
 ) : HerdrLink {
 
-    override val files: RemoteFiles = SftpFiles()
+    private val sftpFiles = SftpFiles()
+    override val files: RemoteFiles get() = sftpFiles
+
+    override fun coreOpeners(explicit: String?): List<StreamOpener> {
+        val paths = if (explicit != null) listOf(explicit) else {
+            val config = try {
+                val path = "$homeDir/.config/herdr-core/config.toml"
+                sftpFiles.size(path)?.takeIf { it in 1..262144 }?.let {
+                    CoreSocketPaths.configSocket(sftpFiles.read(path, 0, it.toInt()).decodeToString())
+                }
+            } catch (_: SftpException) { null }
+            val uid = try { sftpFiles.homeUid() } catch (_: SftpException) { null }
+            CoreSocketPaths.candidates(homeDir, uid, config)
+        }
+        return paths.map { path -> StreamOpener { open(path) } }
+    }
 
     /** SFTP on one lazily opened channel; JSch channels are not thread-safe, hence the lock. */
     private inner class SftpFiles : RemoteFiles {
@@ -58,6 +82,8 @@ class SshSession private constructor(
                 ?: (session.openChannel("sftp") as ChannelSftp).also { it.connect(CHANNEL_TIMEOUT_MS); channel = it }
             block(open)
         }
+
+        fun homeUid(): Long = sftp { it.stat(homeDir).uId.toLong() and 0xffffffffL }
 
         override fun size(path: String): Long? = try {
             sftp { it.stat(path) }.takeIf { !it.isDir }?.size
@@ -104,20 +130,31 @@ class SshSession private constructor(
     override val isConnected: Boolean
         get() = session.isConnected
 
-    override fun open(): SocketStream {
+    override fun open(): SocketStream = open(socketPath)
+
+    private fun open(path: String): SocketStream {
+        require(path.startsWith('/') && '\u0000' !in path) { "Socket path must be absolute" }
         val channel = session.openChannel("direct-streamlocal@openssh.com") as ChannelDirectStreamLocal
-        channel.socketPath = socketPath
-        val outbound = QueueInputStream()
-        channel.setInputStream(outbound)
+        channel.socketPath = path
         val inbound = channel.inputStream
-        channel.connect(CHANNEL_TIMEOUT_MS)
+        // Without an input pump JSch waits for SSH_MSG_CHANNEL_OPEN_CONFIRMATION here.
+        try {
+            channel.connect(CHANNEL_TIMEOUT_MS)
+        } catch (e: JSchException) {
+            val reason = channel.exitStatus
+            channel.disconnect()
+            throw when (reason) {
+                1 -> ForwardDenied(path, e)
+                // OpenSSH also sends CONNECT_FAILED for a policy-denied streamlocal request.
+                2 -> if (sftpFiles.size(path) == null) SocketUnavailable(path, e)
+                    else ForwardDenied(path, e, confirmed = false)
+                else -> e
+            }
+        }
         return object : SocketStream {
             override val input: InputStream = inbound
-            override val output: OutputStream = outbound.sink
-            override fun close() {
-                outbound.close()
-                channel.disconnect()
-            }
+            override val output: OutputStream = channel.outputStream
+            override fun close() = channel.disconnect()
         }
     }
 

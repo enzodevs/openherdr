@@ -21,6 +21,7 @@ data class ServerProfile(
     val port: Int = 22,
     val user: String,
     val herdrSession: String? = null,
+    val coreSocketPath: String? = null,
 ) {
     val target: SshTarget
         get() = SshTarget(host.trim(), port, user.trim(), herdrSession?.trim()?.takeIf { it.isNotEmpty() })

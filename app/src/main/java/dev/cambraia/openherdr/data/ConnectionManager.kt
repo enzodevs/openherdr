@@ -34,6 +34,8 @@ import java.io.IOException
 /** An authenticated transport to one herdr server. */
 interface HerdrLink : StreamOpener, Closeable {
     val isConnected: Boolean
+    val socketPath: String get() = "default"
+    fun coreOpeners(explicit: String?): List<StreamOpener> = emptyList()
 
     /** Read-only file access on the host, used to show agent conversations; null when unsupported. */
     val files: RemoteFiles? get() = null
