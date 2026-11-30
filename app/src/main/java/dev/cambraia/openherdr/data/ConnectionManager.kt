@@ -261,33 +261,46 @@ class ConnectionManager(
 
     suspend fun abandonPendingCreate(requestId: String) = withContext(io) { coreCreations.abandon(requestId) }
 
+    private fun createClient(current: Active, expected: Long?): HerdrClient {
+        fun checkSession() = synchronized(this) {
+            if (active[BackendKind.Tui] !== current || expected != tuiConnection)
+                throw IOException("Terminal session changed. Reopen the create dialog.")
+        }
+        checkSession()
+        return current.tui().guarded(::checkSession)
+    }
+
     /** Desktop adopts unnamed groups. Only TUI receives [label]. */
-    suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?): String {
+    suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?, tuiGeneration: Long? = null): String {
         val current = connected(backend)
         val core = current.backend as? CoreBackend
-        return if (core == null) created(current, current.tui().createWorkspace(label, cwd), command)
+        return if (core == null) createClient(current, tuiGeneration).let { client ->
+            created(current, client.createWorkspace(label, cwd), command, client)
+        }
         else created(current, withContext(io) { coreCreations.workspace(core, cwd ?: current.link.files?.home, command) }, null)
     }
 
     /** Desktop adopts unnamed tabs. Only TUI receives [label]. */
-    suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?): String {
+    suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?, tuiGeneration: Long? = null): String {
         val (current, raw) = route(workspaceId, "space")
         require(current.backend.id == backend) { "Workspace belongs to another backend" }
         val core = current.backend as? CoreBackend
-        return if (core == null) created(current, current.tui().createTab(raw, label), command)
+        return if (core == null) createClient(current, tuiGeneration).let { client ->
+            created(current, client.createTab(raw, label), command, client)
+        }
         else {
             val parent = snapshot.value.spaceTargets[workspaceId] ?: throw IOException("Space is no longer available")
             created(current, withContext(io) { coreCreations.tab(core, parent, command) }, null)
         }
     }
 
-    suspend fun createPane(backend: BackendId, targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?): String {
+    suspend fun createPane(backend: BackendId, targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?, tuiGeneration: Long? = null): String {
         val (current, raw) = route(targetPaneId, "pane")
         require(current.backend.id == backend) { "Pane belongs to another backend" }
-        val client = current.tui()
+        val client = createClient(current, tuiGeneration)
         val pane = client.splitPane(raw, direction, cwd)
         if (label != null) client.renamePane(pane, label)
-        return created(current, pane, command)
+        return created(current, pane, command, client)
     }
 
     suspend fun createShell(backend: BackendId, tabId: String, command: String? = null): String {
@@ -298,9 +311,9 @@ class ConnectionManager(
         return created(current, withContext(io) { coreCreations.shell(core, target, command) }, null)
     }
 
-    private suspend fun created(current: Active, raw: String, command: String?): String {
+    private suspend fun created(current: Active, raw: String, command: String?, client: HerdrClient? = null): String {
         current.refresh.trySend(Unit)
-        if (!command.isNullOrBlank()) current.backend.submit(raw, command)
+        if (!command.isNullOrBlank()) requireNotNull(client).submit(raw, command)
         val key = current.backend.id.key("pane", raw)
         withTimeoutOrNull(5_000) { snapshot.first { s -> s.panes.any { it.id == key } } }
         return key
@@ -454,9 +467,11 @@ class ConnectionManager(
                         backend.events(panes).collect { current.refresh.trySend(Unit) }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        if (backend is TuiBackend) throw e
                         // A fresh read below also tests whether this backend needs rediscovery.
                     }
+                    if (backend is TuiBackend) throw IOException("Terminal subscription closed")
                     current.refresh.trySend(Unit)
                     delay(1_000)
                 }

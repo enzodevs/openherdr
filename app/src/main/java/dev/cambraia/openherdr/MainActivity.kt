@@ -238,11 +238,11 @@ private class TreeActionsImpl(private val connections: ConnectionManager) : Tree
     override suspend fun pendingCreates(profile: String) = connections.pendingCreates(profile)
     override suspend fun resolvePendingCreate(backend: BackendId, requestId: String) = connections.resolvePendingCreate(backend, requestId)
     override suspend fun abandonPendingCreate(requestId: String) = connections.abandonPendingCreate(requestId)
-    override suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?) = connections.createWorkspace(backend, label, cwd, command)
+    override suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?, tuiGeneration: Long?) = connections.createWorkspace(backend, label, cwd, command, tuiGeneration)
     override suspend fun createShell(backend: BackendId, tabId: String, command: String?) = connections.createShell(backend, tabId, command)
-    override suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?) = connections.createTab(backend, workspaceId, label, command)
-    override suspend fun createPane(backend: BackendId, targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?) =
-        connections.createPane(backend, targetPaneId, direction, cwd, label, command)
+    override suspend fun createTab(backend: BackendId, workspaceId: String, label: String?, command: String?, tuiGeneration: Long?) = connections.createTab(backend, workspaceId, label, command, tuiGeneration)
+    override suspend fun createPane(backend: BackendId, targetPaneId: String, direction: String, cwd: String?, label: String?, command: String?, tuiGeneration: Long?) =
+        connections.createPane(backend, targetPaneId, direction, cwd, label, command, tuiGeneration)
     override suspend fun renameWorkspace(workspaceId: String, label: String) = connections.renameWorkspace(workspaceId, label)
     override suspend fun renameTab(tabId: String, label: String) = connections.renameTab(tabId, label)
     override suspend fun closeGroup(key: String, type: String, plan: dev.cambraia.openherdr.data.GroupClosePlan) =

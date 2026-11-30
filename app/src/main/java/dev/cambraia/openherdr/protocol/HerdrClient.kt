@@ -33,6 +33,18 @@ class HerdrClient(
 ) {
     private val ids = AtomicLong()
 
+    /** Check the dialog's generation after opening each channel, before writing its RPC. */
+    internal fun guarded(check: () -> Unit) = HerdrClient(StreamOpener {
+        val stream = opener.open()
+        try {
+            check()
+            stream
+        } catch (e: Exception) {
+            stream.close()
+            throw e
+        }
+    }, io)
+
     suspend fun call(method: String, params: JsonObject = JsonObject(emptyMap())): JsonObject =
         withContext(io) {
             opener.open().use { stream ->

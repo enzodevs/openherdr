@@ -131,6 +131,30 @@ class ConnectionManagerTest {
         }.also { assertTrue(what, done(it)) }
     }
 
+    @Test fun sameSocketReconnectWithReusedIdsRejectsStaleWorkspaceTabAndPane() = runBlocking {
+        var server = FakeHerdr()
+        val m = manager({ server.link() })
+        m.connect(profile)
+        val old = waitFor("first generation", { m.snapshot.value }) { it.loaded }
+        val tui = old.backends.single()
+        server = FakeHerdr()
+        m.connect(profile)
+        val replacement = waitFor("next generation", { m.snapshot.value }) { it.tuiConnection > old.tuiConnection }
+        assertEquals(tui, replacement.backends.single())
+        assertEquals(old.panes.map { it.id }, replacement.panes.map { it.id })
+        assertThrows(java.io.IOException::class.java) { runBlocking {
+            m.createTab(tui, old.workspaces.first().id, null, "stale", old.tuiConnection)
+        } }
+        assertThrows(java.io.IOException::class.java) { runBlocking {
+            m.createPane(tui, old.panes.first().id, "right", null, null, "stale", old.tuiConnection)
+        } }
+        assertThrows(java.io.IOException::class.java) { runBlocking {
+            m.createWorkspace(tui, null, null, "stale", old.tuiConnection)
+        } }
+        assertTrue(server.methods.none { it.startsWith("workspace.create") || it.startsWith("tab.create") ||
+            it.startsWith("pane.split") || it.startsWith("pane.send") })
+    }
+
     @Test fun staleCreateDestinationCannotFallBackToConnectedTui() {
         val herdr = FakeHerdr()
         val manager = manager({ herdr.link() })

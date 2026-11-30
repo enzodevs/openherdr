@@ -196,7 +196,7 @@ class SshHerdrIntegrationTest {
             org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
                 requireScratchTui(tui.copy(instance = "$scratchHome/.config/herdr/herdr.sock"))
             }
-            val first = manager.createWorkspace(tui, "TUI fixture", scratchHome, "printf 'tui-%s\\n' ready")
+            val first = manager.createWorkspace(tui, "TUI fixture", scratchHome, "printf 'tui-%s\\n' ready", tuiOnly.tuiConnection)
             assertEquals(tui, BackendId.parse(first, "pane").first)
             withTimeout(8_000) { while ("tui-ready" !in manager.read(first).text) delay(50) }
         } finally {

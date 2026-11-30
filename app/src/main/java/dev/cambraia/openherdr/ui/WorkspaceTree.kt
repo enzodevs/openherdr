@@ -400,7 +400,9 @@ fun CreateDialog(
     withCwd: Boolean = false,
     initial: BackendId? = null,
     suggestions: List<String> = emptyList(),
-    onCreate: suspend (backend: BackendId, label: String?, cwd: String?, command: String?) -> Unit,
+    initialGeneration: Long,
+    tuiGeneration: Long,
+    onCreate: suspend (backend: BackendId, label: String?, cwd: String?, command: String?, tuiGeneration: Long?) -> Unit,
     onResolve: suspend (Unconfirmed) -> Unit,
     stillPending: suspend (requestId: String) -> Boolean,
     onDismiss: () -> Unit,
@@ -409,6 +411,7 @@ fun CreateDialog(
     var cwd by remember { mutableStateOf("") }
     var command by remember { mutableStateOf("") }
     var chosen by remember { mutableStateOf(initial ?: destinations.firstOrNull()) }
+    var chosenGeneration by remember { mutableStateOf(initialGeneration) }
     var unconfirmed by remember { mutableStateOf<Unconfirmed?>(null) }
     val target = chosen
     val editable = unconfirmed == null
@@ -416,7 +419,8 @@ fun CreateDialog(
     val kinds = remember { sortedSetOf<BackendKind>() }.apply { addAll(destinations.map { it.kind }); target?.let { add(it.kind) } }
     fun current(kind: BackendKind) = destinations.firstOrNull { it.kind == kind && it in connected }
     val named = withLabel && target?.kind == BackendKind.Tui
-    val blocked = createBlocker(target, unconfirmed, destinations, connected, kinds.size)
+    val staleTui = target?.kind == BackendKind.Tui && chosenGeneration != tuiGeneration
+    val blocked = if (staleTui) "Terminal session changed. Reopen this dialog." else createBlocker(target, unconfirmed, destinations, connected, kinds.size)
     ActionDialog(
         title, if (unconfirmed != null) "Check again" else "Create",
         enabled = blocked == null,
@@ -430,6 +434,7 @@ fun CreateDialog(
                     label.trim().ifEmpty { null }.takeIf { named },
                     if (withCwd) expandHome(cwd.trim(), home) else null,
                     command.trim().ifEmpty { null },
+                    chosenGeneration.takeIf { backend.kind == BackendKind.Tui },
                 )
             } catch (e: CreationUncertain) {
                 unconfirmed = Unconfirmed(pending?.backend ?: backend, e.requestId)
@@ -454,7 +459,7 @@ fun CreateDialog(
                     val option = current(kind)
                     SegmentedButton(
                         selected = kind == target?.kind,
-                        onClick = { option?.let { chosen = it } },
+                        onClick = { option?.let { chosen = it; chosenGeneration = tuiGeneration } },
                         enabled = editable && option != null,
                         shape = SegmentedButtonDefaults.itemShape(index, kinds.size),
                         colors = SegmentedButtonDefaults.colors(
