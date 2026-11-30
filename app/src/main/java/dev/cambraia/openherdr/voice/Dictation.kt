@@ -90,6 +90,7 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
     val state: StateFlow<DictationState> = _state.asStateFlow()
 
     private val control = Mutex()
+    private var pendingDestination: Pair<String, String>? = null
     private val loadLock = Mutex()
     private var recognizer: OfflineRecognizer? = null
     private var recording: Job? = null
@@ -118,7 +119,12 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
     }
 
     suspend fun migrateDestination(old: String, key: String) = withContext(Dispatchers.IO) {
-        control.withLock { migrateTakeTag(tagFile, old, key) }
+        control.withLock {
+            migrateTakeTag(tagFile, old, key)?.let { error ->
+                pendingDestination = old to key
+                _state.value = DictationState.Failed("The recording was kept. Could not update its destination: ${error.message}", seconds())
+            }
+        }
     }
 
     fun pause() = command {
@@ -179,6 +185,7 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
     }
 
     private fun clear() {
+        pendingDestination = null
         audio.delete()
         tagFile.delete()
     }
@@ -259,7 +266,8 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
                 _state.value = DictationState.Failed("No speech was recognized in this recording.", length)
                 return
             }
-            onText(tagFile.readText(), text)
+            val tag = tagFile.readText()
+            onText(pendingDestination?.takeIf { it.first == tag }?.second ?: tag, text)
             clear()
             _state.value = DictationState.Idle
         } catch (e: CancellationException) {
@@ -303,9 +311,15 @@ class Dictation(private val context: Context, private val scope: CoroutineScope)
     }
 }
 
-internal fun migrateTakeTag(file: File, old: String, key: String) {
-    if (!file.isFile || file.readText() != old) return
-    val replacement = File(file.parentFile, "take.tag.new")
-    replacement.writeText(key)
-    java.nio.file.Files.move(replacement.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+internal fun migrateTakeTag(file: File, old: String, key: String): IOException? {
+    return try {
+        if (file.isFile && file.readText() == old) {
+            val replacement = File(file.parentFile, "take.tag.new")
+            replacement.writeText(key)
+            java.nio.file.Files.move(replacement.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        }
+        null
+    } catch (e: IOException) {
+        e
+    }
 }

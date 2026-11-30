@@ -18,6 +18,16 @@ class DraftsTest {
     }
 
     @Test
+    fun failedTakeTagWritePreservesOriginalRecordingAndDestination() {
+        val tag = folder.newFile("take.tag").apply { writeText("legacy") }
+        val audio = folder.newFile("take.pcm").apply { writeBytes(byteArrayOf(4, 2)) }
+        folder.newFolder("take.tag.new") // even a privileged test process cannot write a file here
+        org.junit.Assert.assertNotNull(dev.cambraia.openherdr.voice.migrateTakeTag(tag, "legacy", "scoped"))
+        assertEquals("legacy", tag.readText())
+        org.junit.Assert.assertArrayEquals(byteArrayOf(4, 2), audio.readBytes())
+    }
+
+    @Test
     fun dictationIsAddedAfterWhatWasAlreadyWritten() {
         assertEquals("first take", Drafts.join("", " first take "))
         assertEquals("first take second take", Drafts.join("first take \n", "second take"))
