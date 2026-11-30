@@ -1,5 +1,10 @@
 package dev.cambraia.openherdr.protocol
 
+import dev.cambraia.openherdr.data.BackendId
+import dev.cambraia.openherdr.data.BackendKind
+import dev.cambraia.openherdr.data.CoreBackend
+import dev.cambraia.openherdr.data.CoreShellCreations
+import dev.cambraia.openherdr.data.ShellTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -113,6 +118,53 @@ class CoreClientTest {
         assertEquals(listOf("hello", "terminal.send"), messages(writes.last()).map { it.string("method") })
         assertEquals(3, writes.size)
         assertTrue(closed.get() >= 3)
+    }
+
+    @Test(timeout = 5000) fun withheldRunReplyReconcilesOriginalShellBeforeAnotherCreate() = runBlocking {
+        val calls = mutableListOf<String>()
+        var acceptedLabels: JsonObject? = null
+        var listingAvailable = false
+        val open = StreamOpener {
+            val replies = dev.cambraia.openherdr.ssh.QueueInputStream()
+            object : SocketStream {
+                override val input = replies
+                override val output = object : ByteArrayOutputStream() {
+                    override fun flush() {
+                        val rpc = Json.parseToJsonElement(toString("UTF-8")).jsonObject
+                        reset()
+                        val method = rpc.string("method")!!
+                        val id = rpc.string("id")!!.toInt()
+                        calls += method
+                        val response = when (method) {
+                            "hello" -> captured("discovery", id, 1)
+                            "doc.get" -> captured("layout", id, 2)
+                            "terminal.run" -> {
+                                acceptedLabels = rpc.getValue("params").jsonObject.getValue("labels").jsonObject
+                                return // core accepted the run, but its acknowledgement never arrives
+                            }
+                            "terminal.list" -> {
+                                if (!listingAvailable) { replies.close(); return }
+                                val list = CoreProtocol.result(captured("terminals", id, 3), id.toLong())
+                                val shell = JsonObject(list.objects("terminals").first() + ("labels" to acceptedLabels!!))
+                                result(id, JsonObject(list + ("terminals" to JsonArray(listOf(shell)))).toString())
+                            }
+                            else -> error(method)
+                        }
+                        replies.sink.write(response.toByteArray())
+                    }
+                }
+                override fun close() = replies.close()
+            }
+        }
+        val client = CoreClient(open, rpcTimeoutMillis = 200)
+        val id = BackendId("profile", BackendKind.Core, client.hello())
+        val creates = CoreShellCreations()
+        val tab = ShellTarget(null, "sp1", "tb1")
+        assertThrows(CreationUncertain::class.java) { runBlocking { creates.create(CoreBackend(id, client), tab) } }
+        assertThrows(CreationUncertain::class.java) { runBlocking { creates.create(CoreBackend(id, client), tab) } }
+        listingAvailable = true
+        assertEquals("t1", creates.create(CoreBackend(id, client), tab))
+        assertEquals(listOf("doc.get", "terminal.run", "terminal.list", "terminal.list"), calls.filter { it != "hello" })
     }
 
     @Test fun replacingSocketCannotDeliverCloseToAnotherInstance() {

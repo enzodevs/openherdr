@@ -65,6 +65,9 @@ object CoreProtocol {
 class SubmissionUncertain(cause: Throwable) :
     IOException("Delivery is uncertain. Check the terminal before sending again. Your draft is saved.", cause)
 
+class CreationUncertain(cause: Throwable) :
+    IOException("Shell creation is uncertain. Check the live terminals before creating another shell.", cause)
+
 class CoreClient(private val opener: StreamOpener, private val io: CoroutineDispatcher = Dispatchers.IO,
                  private val rpcTimeoutMillis: Long = 30_000) {
     private val ids = AtomicLong()
@@ -126,8 +129,8 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         if (identify(stream, reader) != expected) throw IOException("Core instance changed")
     }
 
-    private suspend fun call(method: String, params: JsonObject = buildJsonObject {}, submission: Boolean = false): JsonObject {
-        val writing = if (submission) AtomicBoolean(false) else null
+    private suspend fun call(method: String, params: JsonObject = buildJsonObject {}, uncertain: ((Exception) -> IOException)? = null): JsonObject {
+        val writing = uncertain?.let { AtomicBoolean(false) }
         try {
             return withTimeoutOrNull(rpcTimeoutMillis) {
                 val context = coroutineContext
@@ -143,7 +146,7 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
         } catch (e: HerdrException) {
             throw e
         } catch (e: Exception) {
-            if (writing?.get() == true) throw SubmissionUncertain(e)
+            if (writing?.get() == true) throw uncertain(e)
             throw e
         }
     }
@@ -165,26 +168,27 @@ class CoreClient(private val opener: StreamOpener, private val io: CoroutineDisp
     }
 
     suspend fun submit(address: String, text: String) {
-        if (text.isEmpty()) call("terminal.keys", terminal(address) { putJsonArray("keys") { add("enter") } }, submission = true)
-        else call("terminal.send", terminal(address) { put("text", text) }, submission = true)
+        if (text.isEmpty()) call("terminal.keys", terminal(address) { putJsonArray("keys") { add("enter") } }, uncertain = ::SubmissionUncertain)
+        else call("terminal.send", terminal(address) { put("text", text) }, uncertain = ::SubmissionUncertain)
     }
 
     suspend fun keys(address: String, keys: List<String>) {
         call("terminal.keys", terminal(address) { put("keys", JsonArray(keys.map(::JsonPrimitive))) })
     }
 
-    suspend fun run(space: String, tab: String, machine: String?, cwd: String?): String {
+    suspend fun run(space: String, tab: String, machine: String?, cwd: String?, requestId: String): String {
         val r = call("terminal.run", buildJsonObject {
             cwd?.takeIf { it.isNotBlank() }?.let { put("cwd", it) }
             machine?.let { put("on", it) }
             put("keep", true)
             putJsonObject("labels") {
+                put("openherdr.create", requestId)
                 put("herdr.space", space)
                 put("herdr.tab", tab)
                 put("herdr.seen", "0")
             }
-        })
-        return r.getValue("address").jsonPrimitive.content
+        }, uncertain = ::CreationUncertain)
+        return r.string("address")?.takeIf { it.isNotBlank() } ?: throw CreationUncertain(IOException("Missing terminal address"))
     }
 
     suspend fun kill(address: String) { call("terminal.kill", terminal(address)) }

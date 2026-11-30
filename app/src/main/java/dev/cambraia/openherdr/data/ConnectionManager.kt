@@ -127,6 +127,7 @@ class ConnectionManager(
     private var tuiConnection = 0L
     private var generation = 0L
     private var job: Job? = null
+    private val shellCreations = CoreShellCreations()
     private val active = mutableMapOf<BackendKind, Active>()
 
     @Synchronized
@@ -252,7 +253,7 @@ class ConnectionManager(
         val (current, _) = route(tabId, "tab")
         val target = _snapshot.value.shellTargets[tabId] ?: throw IOException("Tab is no longer available")
         val backend = current.backend as? CoreBackend ?: throw IOException("Core shell creation unavailable")
-        return created(current, backend.createShell(target), null)
+        return created(current, shellCreations.create(backend, target), null)
     }
 
     private suspend fun created(current: Active, raw: String, command: String?): String {

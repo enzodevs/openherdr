@@ -2,6 +2,10 @@ package dev.cambraia.openherdr.data
 
 import dev.cambraia.openherdr.protocol.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.util.UUID
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonNull
@@ -66,18 +70,57 @@ internal class CoreBackend(override val id: BackendId, val client: CoreClient) :
         client.kill(address)
     }
 
-    suspend fun createShell(target: ShellTarget): String {
-        val space = client.layout(target.machine)?.objects("spaces")?.firstOrNull { it.string("id") == target.space }
-        require(space != null && space.objects("tabs").any { it.string("id") == target.tab }) { "Tab is no longer available" }
-        return client.run(target.space, target.tab, target.machine, space.string("folder"))
-    }
-
     suspend fun markSeen(address: String, visibleTurn: Long) {
         val t = client.get(address)
         val turn = t.string("turn")?.toLongOrNull() ?: return
         val seen = (t["labels"] as? JsonObject)?.string("herdr.seen")?.toLongOrNull()
         if (turn == visibleTurn && t["status"] is JsonObject && (seen == null || turn > seen))
             client.label(address, "herdr.seen", turn.toString())
+    }
+}
+
+/** Pending requests outlive rediscovery of the same backend on a fresh SSH transport. */
+internal class CoreShellCreations {
+    private val lock = Mutex()
+    private val pending = mutableMapOf<Pair<BackendId, ShellTarget>, String>()
+
+    suspend fun create(backend: CoreBackend, target: ShellTarget): String = lock.withLock {
+        val key = backend.id to target
+        val client = backend.client
+        pending[key]?.let { request ->
+            val address = try {
+                val listing = client.list()
+                if (target.machine != null && listing.objects("machines").none {
+                        it.string("name") == target.machine && it.string("state") == "connected"
+                    }) throw IOException("Target machine is offline")
+                listing.objects("terminals").firstOrNull {
+                    val machine = it.string("address")?.substringBeforeLast('/', "")?.ifEmpty { null }
+                    it.string("state") == "live" && machine == target.machine &&
+                        (it["labels"] as? JsonObject)?.string("openherdr.create") == request
+                }?.string("address")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw CreationUncertain(e)
+            }
+            pending.remove(key)
+            return@withLock address ?: throw IOException("Checked the live terminals. No shell from the previous request was found. Confirm to create a shell.")
+        }
+
+        val space = client.layout(target.machine)?.objects("spaces")?.singleOrNull { it.string("id") == target.space }
+        require(space != null && space.objects("tabs").count { it.string("id") == target.tab } == 1) { "Tab is no longer available" }
+        val request = UUID.randomUUID().toString()
+        pending[key] = request
+        try {
+            client.run(target.space, target.tab, target.machine, space.string("folder"), request).also { pending.remove(key) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: CreationUncertain) {
+            throw e
+        } catch (e: Exception) {
+            pending.remove(key)
+            throw e
+        }
     }
 }
 

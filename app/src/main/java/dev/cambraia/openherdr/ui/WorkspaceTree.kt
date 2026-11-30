@@ -293,7 +293,18 @@ fun RenameDialog(title: String, initial: String, allowEmpty: Boolean = false, on
 /** New workspace (with a directory) or new tab; both can start a command right away. */
 @Composable
 fun NewShellDialog(tab: String, onCreate: suspend () -> Unit, onDismiss: () -> Unit) {
-    ActionDialog("New shell in $tab", "Create", onConfirm = onCreate, onDismiss = onDismiss) {}
+    var checking by remember { mutableStateOf(false) }
+    ActionDialog("New shell in $tab", if (checking) "Check live terminals" else "Create", onConfirm = {
+        try {
+            onCreate()
+        } catch (e: dev.cambraia.openherdr.protocol.CreationUncertain) {
+            checking = true
+            throw e
+        } catch (e: Exception) {
+            checking = false
+            throw e
+        }
+    }, onDismiss = onDismiss) {}
 }
 
 @Composable
