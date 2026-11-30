@@ -22,3 +22,39 @@ class CreateCopyTest {
         assertEquals("Reconnecting. Workspaces appear when the server is back.", emptyBody(false, setOf(BackendKind.Tui), canCreate = false))
     }
 }
+
+class CreateRecoveryTest {
+    private val tui = dev.cambraia.openherdr.data.BackendId("p", BackendKind.Tui, "tui")
+    private val core1 = dev.cambraia.openherdr.data.BackendId("p", BackendKind.Core, "core-1")
+    private val core2 = core1.copy(instance = "core-2")
+    private val elsewhere = core1.copy(profile = "other")
+
+    @Test fun reachIsPinnedToTheInstance() {
+        assertEquals(Reach.Ready, reach(core1, setOf(tui, core1)))
+        assertEquals(Reach.Restarted, reach(core1, setOf(tui, core2)))
+        assertEquals(Reach.Waiting, reach(core1, setOf(tui, elsewhere)))
+        assertEquals(Reach.Waiting, reach(core1, emptySet()))
+    }
+
+    @Test fun aDroppedDesktopNeverFallsBackToTerminal() {
+        // Fresh create: Desktop chosen, Desktop gone, Terminal still up.
+        val fresh = createBlocker(core1, null, listOf(tui), setOf(tui), offered = 2)
+        org.junit.Assert.assertNotNull(fresh)
+        assertEquals(null, createBlocker(core1, null, listOf(tui, core1), setOf(tui, core1), offered = 2))
+        assertEquals("Herdr desktop restarted. Tap Desktop to use it again.",
+            createBlocker(core1, null, listOf(tui, core2), setOf(tui, core2), offered = 2))
+        // Check again: only the original instance may answer, whatever else is connected.
+        val pending = Unconfirmed(core1, "req")
+        assertEquals(null, createBlocker(core1, pending, listOf(tui, core1), setOf(tui, core1), offered = 2))
+        org.junit.Assert.assertTrue(createBlocker(tui, pending, listOf(tui), setOf(tui), offered = 2)!!.startsWith("Waiting for Herdr desktop"))
+        org.junit.Assert.assertTrue(createBlocker(core2, pending, listOf(tui, core2), setOf(tui, core2), offered = 2)!!.contains("can no longer be checked"))
+    }
+
+    @Test fun pendingRowSaysWhatCanBeDoneNow() {
+        val request = dev.cambraia.openherdr.data.PendingCreate("req", core1, dev.cambraia.openherdr.data.CreateObject.Workspace,
+            dev.cambraia.openherdr.data.ShellTarget(null, "sp", "tb"), "/home/u/app", "codex")
+        org.junit.Assert.assertTrue(pendingAdvice(request, Reach.Ready).contains("Forget only clears this note"))
+        assertEquals("Waiting for Herdr desktop to reconnect before it can be checked.", pendingAdvice(request, Reach.Waiting))
+        org.junit.Assert.assertTrue(pendingAdvice(request, Reach.Restarted).contains("no longer be checked"))
+    }
+}

@@ -111,7 +111,26 @@ fun AgentsTab(
     val createWorkspace = destinations.isNotEmpty()
     // The origin hint only tells rows apart while more than one backend is on the board.
     val mixed = (snapshot.backends.map { it.kind } + snapshot.workspaces.map { BackendId.parse(it.id, "space").first.kind }).toSet().size > 1
-    var dialog by remember(snapshot.tuiConnection, createWorkspace) { mutableStateOf<TreeDialog?>(null) }
+    // Dialogs belong to the server profile; a backend reconnect never discards a create in progress.
+    var dialog by remember(profile?.id) { mutableStateOf<TreeDialog?>(null) }
+    // Renames act on the TUI session they were opened in (closes re-check their own plan below).
+    androidx.compose.runtime.LaunchedEffect(snapshot.tuiConnection) {
+        if (dialog is TreeDialog.RenameWorkspace || dialog is TreeDialog.RenameTab) dialog = null
+    }
+    val connected = if (live) snapshot.backends else emptySet()
+    // Unconfirmed creates live in the backend's journal, so they come back after a restart.
+    var pendingVersion by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    val pending by androidx.compose.runtime.produceState(emptyList<PendingCreate>(), profile?.id, pendingVersion) {
+        value = profile?.id?.let { id -> runCatching { actions.pendingCreates(id) }.getOrNull() } ?: emptyList()
+    }
+    var notice by remember(profile?.id) { mutableStateOf<String?>(null) }
+    suspend fun stillPending(requestId: String) =
+        profile?.id?.let { id -> actions.pendingCreates(id).any { it.requestId == requestId } } ?: false
+    suspend fun resolve(backend: BackendId, requestId: String) = try {
+        onOpenPane(actions.resolvePendingCreate(backend, requestId))
+    } finally {
+        pendingVersion++
+    }
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomInset),
@@ -143,6 +162,34 @@ fun AgentsTab(
                     snapshot.warnings.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = Graphite.muted) }
                 }
             }
+        }
+        notice?.let { message ->
+            item(key = "pending-notice") {
+                Panel(Modifier.fillMaxWidth().animateItem()) {
+                    Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(message, style = MaterialTheme.typography.bodySmall, color = Graphite.muted, modifier = Modifier.weight(1f))
+                        androidx.compose.material3.TextButton(onClick = { notice = null }) { Text("OK") }
+                    }
+                }
+            }
+        }
+        if (profile != null) items(pending, key = { "pending-${it.requestId}" }) { request ->
+            PendingCreateRow(
+                request, snapshot.home, connected,
+                onCheck = {
+                    try {
+                        resolve(request.backend, request.requestId)
+                    } catch (e: Exception) {
+                        // A check that settles the request removes its row; keep the answer on the board.
+                        if (e !is kotlinx.coroutines.CancellationException && !stillPending(request.requestId)) notice = e.message
+                        throw e
+                    }
+                },
+                onForget = {
+                    try { actions.abandonPendingCreate(request.requestId) } finally { pendingVersion++ }
+                },
+                modifier = Modifier.animateItem(),
+            )
         }
         when {
             profile == null && profiles.isEmpty() -> item(key = "first-run") {
@@ -251,43 +298,38 @@ fun AgentsTab(
     }
 
     val suggestions = remember(snapshot.agents) { startCommandSuggestions(snapshot.agents) }
-    // Tabs, panes and shells inherit their parent's backend; empty while it is offline.
-    fun parentBackend(key: String, type: String) = listOf(BackendId.parse(key, type).first).filter(::online)
+    // Tabs, panes and shells are pinned to their parent's backend instance; no choice, no fallback.
+    fun parent(key: String, type: String) = listOf(BackendId.parse(key, type).first)
+    val created: suspend (suspend () -> String) -> Unit = { create ->
+        try { onOpenPane(create()) } finally { pendingVersion++ }
+    }
+    @Composable
+    fun Create(title: String, destinations: List<BackendId>, withLabel: Boolean = true, withCwd: Boolean = false, initial: BackendId? = null,
+               onCreate: suspend (BackendId, String?, String?, String?) -> String) = CreateDialog(
+        title, destinations, connected, snapshot.home, withLabel = withLabel, withCwd = withCwd, initial = initial, suggestions = suggestions,
+        onCreate = { b, label, cwd, command -> created { onCreate(b, label, cwd, command) } },
+        onResolve = { resolve(it.backend, it.requestId) },
+        stillPending = ::stillPending,
+        onDismiss = { dialog = null },
+    )
     when (val d = dialog) {
         null -> Unit
-        is TreeDialog.NewWorkspace -> CreateDialog(
-            "New workspace", destinations, snapshot.home, withCwd = true,
-            initial = remember(d) { CreateDefaults.pick(destinations, rememberedDestination())?.kind },
-            suggestions = suggestions,
-            onCreate = { backend, label, cwd, command ->
-                val pane = actions.createWorkspace(backend, label, cwd, command)
-                onDestinationUsed(backend.kind)
-                onOpenPane(pane)
-            },
-            onDismiss = { dialog = null },
-        )
-        is TreeDialog.NewShell -> {
-            val backend = BackendId.parse(d.tab.tab.id, "tab").first
-            if (d.tab.tab.id !in snapshot.shellTargets || !online(backend)) androidx.compose.runtime.LaunchedEffect(d) { dialog = null }
-            else CreateDialog(
-                "New shell in ${d.tab.title}", listOf(backend), snapshot.home, withLabel = false, suggestions = suggestions,
-                onCreate = { b, _, _, command -> onOpenPane(actions.createShell(b, d.tab.tab.id, command)) },
-                onDismiss = { dialog = null },
-            )
+        is TreeDialog.NewWorkspace -> Create(
+            "New workspace", destinations, withCwd = true,
+            initial = remember(d) { CreateDefaults.pick(destinations, rememberedDestination()) },
+        ) { backend, label, cwd, command ->
+            actions.createWorkspace(backend, label, cwd, command).also { onDestinationUsed(backend.kind) }
         }
-        is TreeDialog.NewTab -> CreateDialog(
-            "New tab in ${d.ws.title}", parentBackend(d.ws.workspace.id, "space"), snapshot.home, suggestions = suggestions,
-            onCreate = { b, label, _, command -> onOpenPane(actions.createTab(b, d.ws.workspace.id, label, command)) },
-            onDismiss = { dialog = null },
-        )
-        is TreeDialog.NewPane -> CreateDialog(
-            "New pane in ${d.tab.title}", parentBackend(d.tab.tab.id, "tab"), snapshot.home, suggestions = suggestions,
-            onCreate = { b, label, _, command ->
-                val beside = d.tab.panes.last()
-                onOpenPane(actions.createPane(b, beside.id, d.direction, beside.cwd, label, command))
-            },
-            onDismiss = { dialog = null },
-        )
+        is TreeDialog.NewShell -> Create("New shell in ${d.tab.title}", parent(d.tab.tab.id, "tab"), withLabel = false) { b, _, _, command ->
+            actions.createShell(b, d.tab.tab.id, command)
+        }
+        is TreeDialog.NewTab -> Create("New tab in ${d.ws.title}", parent(d.ws.workspace.id, "space")) { b, label, _, command ->
+            actions.createTab(b, d.ws.workspace.id, label, command)
+        }
+        is TreeDialog.NewPane -> Create("New pane in ${d.tab.title}", parent(d.tab.tab.id, "tab")) { b, label, _, command ->
+            val beside = d.tab.panes.last()
+            actions.createPane(b, beside.id, d.direction, beside.cwd, label, command)
+        }
         is TreeDialog.RenameWorkspace -> RenameDialog(
             "Rename workspace", d.ws.workspace.label,
             onRename = { actions.renameWorkspace(d.ws.workspace.id, it) }, onDismiss = { dialog = null },

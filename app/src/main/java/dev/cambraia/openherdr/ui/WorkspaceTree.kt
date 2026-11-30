@@ -318,15 +318,31 @@ fun RenameDialog(title: String, initial: String, allowEmpty: Boolean = false, on
 }
 
 /** What a create lands in, said the way the PC shows it. */
-private fun BackendKind.landing(): String = when (this) {
+private fun BackendKind.landing(named: Boolean): String = when (this) {
     BackendKind.Tui -> "Created in the background; the PC keeps its current focus."
-    BackendKind.Core -> "Added to Herdr desktop on the PC."
+    BackendKind.Core -> if (named) "Herdr desktop names it after its folder. Rename it on the desktop." else "Added to Herdr desktop on the PC."
 }
 
-private fun BackendKind.product(): String = when (this) {
+fun BackendKind.product(): String = when (this) {
     BackendKind.Tui -> "herdr"
     BackendKind.Core -> "Herdr desktop"
 }
+
+/** Whether a pinned backend instance can take a request right now. */
+enum class Reach { Ready, Waiting, Restarted }
+
+/**
+ * [Reach.Restarted]: the same kind is back under another instance, which can never resolve or
+ * receive a request pinned to the old one, so nothing falls back to it.
+ */
+fun reach(pinned: BackendId, connected: Set<BackendId>): Reach = when {
+    pinned in connected -> Reach.Ready
+    connected.any { it.profile == pinned.profile && it.kind == pinned.kind } -> Reach.Restarted
+    else -> Reach.Waiting
+}
+
+/** A create the destination never confirmed, pinned to its instance and request. */
+data class Unconfirmed(val backend: BackendId, val requestId: String)
 
 /**
  * Agents seen on this server, most used first, as one-tap start commands. herdr reports the
@@ -342,98 +358,132 @@ fun startCommandSuggestions(agents: List<Agent>, limit: Int = 4): List<String> =
 private val CommandWord = Regex("^[a-z][a-z0-9._-]{0,31}$")
 
 /**
+ * Why the create dialog's action is unavailable, or null when it can run. An unconfirmed request
+ * waits for its own instance; a fresh create waits for the pinned destination. Neither falls back.
+ */
+fun createBlocker(target: BackendId?, unconfirmed: Unconfirmed?, destinations: List<BackendId>, connected: Set<BackendId>, offered: Int): String? {
+    unconfirmed?.let { u ->
+        return when (reach(u.backend, connected)) {
+            Reach.Ready -> null
+            Reach.Waiting -> "Waiting for ${u.backend.kind.product()} to reconnect. The request stays listed on the board."
+            Reach.Restarted -> "${u.backend.kind.product()} restarted, so this request can no longer be checked. " +
+                "Look for it on the PC, then forget it on the board."
+        }
+    }
+    return when {
+        target == null -> "Not connected. Wait for the server to come back."
+        target in connected && target in destinations -> null
+        destinations.any { it.kind == target.kind && it in connected } -> "${target.kind.product()} restarted. Tap ${target.kind.title} to use it again."
+        offered > 1 -> "${target.kind.title} is not available right now. Choose another or wait."
+        else -> "${target.kind.product()} is not available right now. Wait for it to reconnect."
+    }
+}
+
+/**
  * Every create: an optional name, directory and start command. [destinations] lists where the new
  * group can go; with more than one, a segmented choice opens on [initial]. Tabs, panes and shells
  * pass their parent's backend alone and get no choice.
  *
- * Herdr desktop may answer that a create is uncertain: the terminal may exist. The fields then
- * lock, because the next press checks that same request instead of sending a new one.
+ * The chosen [BackendId] is pinned, instance included: when it drops, the dialog waits instead of
+ * sending to another backend. Herdr desktop may answer that a create is uncertain; the fields then
+ * lock and the button checks that one request through [onResolve], only while its instance is
+ * [connected]. Herdr desktop names new groups after their folder, so the name field is Terminal-only.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreateDialog(
     title: String,
     destinations: List<BackendId>,
+    connected: Set<BackendId>,
     home: String?,
     withLabel: Boolean = true,
     withCwd: Boolean = false,
-    initial: BackendKind? = null,
+    initial: BackendId? = null,
     suggestions: List<String> = emptyList(),
     onCreate: suspend (backend: BackendId, label: String?, cwd: String?, command: String?) -> Unit,
+    onResolve: suspend (Unconfirmed) -> Unit,
+    stillPending: suspend (requestId: String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
     var label by remember { mutableStateOf("") }
     var cwd by remember { mutableStateOf("") }
     var command by remember { mutableStateOf("") }
-    var kind by remember { mutableStateOf(initial ?: destinations.firstOrNull()?.kind) }
-    var uncertain by remember { mutableStateOf(false) }
-    // Resolved on every pass: a backend that reconnected keeps its kind but may change instance.
-    val target = destinations.firstOrNull { it.kind == kind } ?: destinations.firstOrNull()
-    val editable = !uncertain
+    var chosen by remember { mutableStateOf(initial ?: destinations.firstOrNull()) }
+    var unconfirmed by remember { mutableStateOf<Unconfirmed?>(null) }
+    val target = chosen
+    val editable = unconfirmed == null
+    // The choice keeps every kind offered since opening, so a dropped one reads as unavailable instead of vanishing.
+    val kinds = remember { sortedSetOf<BackendKind>() }.apply { addAll(destinations.map { it.kind }); target?.let { add(it.kind) } }
+    fun current(kind: BackendKind) = destinations.firstOrNull { it.kind == kind && it in connected }
+    val named = withLabel && target?.kind == BackendKind.Tui
+    val blocked = createBlocker(target, unconfirmed, destinations, connected, kinds.size)
     ActionDialog(
-        title, if (uncertain) "Check again" else "Create",
-        enabled = target != null,
+        title, if (unconfirmed != null) "Check again" else "Create",
+        enabled = blocked == null,
         onConfirm = {
+            val pending = unconfirmed
             val backend = target ?: throw java.io.IOException("Not connected")
             try {
-                onCreate(
+                if (pending != null) onResolve(pending)
+                else onCreate(
                     backend,
-                    label.trim().ifEmpty { null }.takeIf { withLabel },
+                    label.trim().ifEmpty { null }.takeIf { named },
                     if (withCwd) expandHome(cwd.trim(), home) else null,
                     command.trim().ifEmpty { null },
                 )
             } catch (e: CreationUncertain) {
-                uncertain = true
+                unconfirmed = Unconfirmed(pending?.backend ?: backend, e.requestId)
                 throw e
             } catch (e: Exception) {
-                uncertain = false
+                // A failed check unlocks only once the request is gone; otherwise it stays bound.
+                if (pending != null && runCatching { stillPending(pending.requestId) }.getOrDefault(true).not()) unconfirmed = null
                 throw e
             }
         },
         onDismiss = onDismiss,
         describe = { e ->
-            if (e is CreationUncertain) "${target?.kind?.product() ?: "herdr"} did not confirm. It may have created this already, " +
-                "so check again before creating another."
+            if (e is CreationUncertain) "${unconfirmed?.backend?.kind?.product() ?: "herdr"} has not confirmed this request. " +
+                "The shell may already exist, so check it before creating another."
             else e.message ?: "Request failed"
         },
     ) {
-        if (destinations.size > 1) {
+        if (kinds.size > 1) {
             Text("Open in", style = MaterialTheme.typography.labelLarge, color = Graphite.muted)
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                destinations.forEachIndexed { index, option ->
+                kinds.forEachIndexed { index, kind ->
+                    val option = current(kind)
                     SegmentedButton(
-                        selected = option == target,
-                        onClick = { kind = option.kind },
-                        enabled = editable,
-                        shape = SegmentedButtonDefaults.itemShape(index, destinations.size),
+                        selected = kind == target?.kind,
+                        onClick = { option?.let { chosen = it } },
+                        enabled = editable && option != null,
+                        shape = SegmentedButtonDefaults.itemShape(index, kinds.size),
                         colors = SegmentedButtonDefaults.colors(
                             activeContainerColor = Graphite.highest,
                             activeContentColor = Graphite.text,
                             inactiveContainerColor = Color.Transparent,
                             inactiveContentColor = Graphite.muted,
                         ),
-                    ) { Text(option.kind.title) }
+                    ) { Text(kind.title) }
                 }
             }
         }
-        if (withLabel) Field(label, { label = it }, "Name", placeholder = "Optional", enabled = editable)
+        if (named) Field(label, { label = it }, "Name", placeholder = "Optional", enabled = editable)
         if (withCwd) Field(cwd, { cwd = it }, "Directory", placeholder = "~", mono = true, enabled = editable)
         Field(command, { command = it }, "Start command", placeholder = "Optional, e.g. claude", mono = true, last = true, enabled = editable)
         if (suggestions.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 suggestions.forEach { word ->
-                    val chosen = command.trim() == word
+                    val selected = command.trim() == word
                     FilterChip(
-                        selected = chosen,
-                        onClick = { command = if (chosen) "" else word },
+                        selected = selected,
+                        onClick = { command = if (selected) "" else word },
                         enabled = editable,
                         label = { Text(word, fontFamily = Mono) },
                     )
                 }
             }
         }
-        target?.let { Text(it.kind.landing(), style = MaterialTheme.typography.bodySmall, color = Graphite.muted) }
-            ?: Text("Not connected. Wait for the server to come back.", style = MaterialTheme.typography.bodySmall, color = Graphite.muted)
+        Text(blocked ?: target?.kind?.landing(withLabel).orEmpty(), style = MaterialTheme.typography.bodySmall, color = Graphite.muted)
     }
 }
 
