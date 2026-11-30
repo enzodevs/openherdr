@@ -379,6 +379,18 @@ fun createBlocker(target: BackendId?, unconfirmed: Unconfirmed?, destinations: L
     }
 }
 
+internal data class CreateFields(
+    val destination: BackendId?,
+    val tuiGeneration: Long,
+    val label: String = "",
+    val cwd: String = "",
+    val command: String = "",
+) {
+    fun singleReplacement(available: List<BackendId>, pending: Unconfirmed?): BackendId? =
+        available.singleOrNull()?.takeIf { pending == null && destination != null && it != destination &&
+            it.profile == destination.profile && it.kind == destination.kind }
+}
+
 /**
  * Every create: an optional name, directory and start command. [destinations] lists where the new
  * group can go; with more than one, a segmented choice opens on [initial]. Tabs, panes and shells
@@ -407,19 +419,15 @@ fun CreateDialog(
     stillPending: suspend (requestId: String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
-    var label by remember { mutableStateOf("") }
-    var cwd by remember { mutableStateOf("") }
-    var command by remember { mutableStateOf("") }
-    var chosen by remember { mutableStateOf(initial ?: destinations.firstOrNull()) }
-    var chosenGeneration by remember { mutableStateOf(initialGeneration) }
+    var fields by remember { mutableStateOf(CreateFields(initial ?: destinations.firstOrNull(), initialGeneration)) }
     var unconfirmed by remember { mutableStateOf<Unconfirmed?>(null) }
-    val target = chosen
+    val target = fields.destination
     val editable = unconfirmed == null
     // The choice keeps every kind offered since opening, so a dropped one reads as unavailable instead of vanishing.
     val kinds = remember { sortedSetOf<BackendKind>() }.apply { addAll(destinations.map { it.kind }); target?.let { add(it.kind) } }
     fun current(kind: BackendKind) = destinations.firstOrNull { it.kind == kind && it in connected }
     val named = withLabel && target?.kind == BackendKind.Tui
-    val staleTui = target?.kind == BackendKind.Tui && chosenGeneration != tuiGeneration
+    val staleTui = target?.kind == BackendKind.Tui && fields.tuiGeneration != tuiGeneration
     val blocked = if (staleTui) "Terminal session changed. Reopen this dialog." else createBlocker(target, unconfirmed, destinations, connected, kinds.size)
     ActionDialog(
         title, if (unconfirmed != null) "Check again" else "Create",
@@ -431,10 +439,10 @@ fun CreateDialog(
                 if (pending != null) onResolve(pending)
                 else onCreate(
                     backend,
-                    label.trim().ifEmpty { null }.takeIf { named },
-                    if (withCwd) expandHome(cwd.trim(), home) else null,
-                    command.trim().ifEmpty { null },
-                    chosenGeneration.takeIf { backend.kind == BackendKind.Tui },
+                    fields.label.trim().ifEmpty { null }.takeIf { named },
+                    if (withCwd) expandHome(fields.cwd.trim(), home) else null,
+                    fields.command.trim().ifEmpty { null },
+                    fields.tuiGeneration.takeIf { backend.kind == BackendKind.Tui },
                 )
             } catch (e: CreationUncertain) {
                 unconfirmed = Unconfirmed(pending?.backend ?: backend, e.requestId)
@@ -459,7 +467,7 @@ fun CreateDialog(
                     val option = current(kind)
                     SegmentedButton(
                         selected = kind == target?.kind,
-                        onClick = { option?.let { chosen = it; chosenGeneration = tuiGeneration } },
+                        onClick = { option?.let { fields = fields.copy(destination = it, tuiGeneration = tuiGeneration) } },
                         enabled = editable && option != null,
                         shape = SegmentedButtonDefaults.itemShape(index, kinds.size),
                         colors = SegmentedButtonDefaults.colors(
@@ -472,16 +480,21 @@ fun CreateDialog(
                 }
             }
         }
-        if (named) Field(label, { label = it }, "Name", placeholder = "Optional", enabled = editable)
-        if (withCwd) Field(cwd, { cwd = it }, "Directory", placeholder = "~", mono = true, enabled = editable)
-        Field(command, { command = it }, "Start command", placeholder = "Optional, e.g. claude", mono = true, last = true, enabled = editable)
+        if (kinds.size == 1) fields.singleReplacement(destinations.filter { it in connected }, unconfirmed)?.let { replacement ->
+            TextButton(onClick = { fields = fields.copy(destination = replacement, tuiGeneration = tuiGeneration) }) {
+                Text("Use ${replacement.kind.title}")
+            }
+        }
+        if (named) Field(fields.label, { fields = fields.copy(label = it) }, "Name", placeholder = "Optional", enabled = editable)
+        if (withCwd) Field(fields.cwd, { fields = fields.copy(cwd = it) }, "Directory", placeholder = "~", mono = true, enabled = editable)
+        Field(fields.command, { fields = fields.copy(command = it) }, "Start command", placeholder = "Optional, e.g. claude", mono = true, last = true, enabled = editable)
         if (suggestions.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 suggestions.forEach { word ->
-                    val selected = command.trim() == word
+                    val selected = fields.command.trim() == word
                     FilterChip(
                         selected = selected,
-                        onClick = { command = if (selected) "" else word },
+                        onClick = { fields = fields.copy(command = if (selected) "" else word) },
                         enabled = editable,
                         label = { Text(word, fontFamily = Mono) },
                     )

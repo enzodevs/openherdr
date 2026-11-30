@@ -50,6 +50,17 @@ class CreateRecoveryTest {
         org.junit.Assert.assertTrue(createBlocker(core2, pending, listOf(tui, core2), setOf(tui, core2), offered = 2)!!.contains("can no longer be checked"))
     }
 
+    @Test fun desktopOnlyReplacementPreservesTypedFieldsAndCannotRebindPending() {
+        val fields = CreateFields(core1, 7, cwd = "/work", command = "codex")
+        val replacement = fields.singleReplacement(listOf(core2), null)
+        assertEquals(core2, replacement)
+        val rebound = fields.copy(destination = replacement)
+        assertEquals("/work", rebound.cwd)
+        assertEquals("codex", rebound.command)
+        assertEquals(null, createBlocker(rebound.destination, null, listOf(core2), setOf(core2), offered = 1))
+        assertEquals(null, fields.singleReplacement(listOf(core2), Unconfirmed(core1, "req")))
+    }
+
     @Test fun pendingRowSaysWhatCanBeDoneNow() {
         val request = dev.cambraia.openherdr.data.PendingCreate("req", core1, dev.cambraia.openherdr.data.CreateObject.Workspace,
             dev.cambraia.openherdr.data.ShellTarget(null, "sp", "tb"), "/home/u/app", "codex")
