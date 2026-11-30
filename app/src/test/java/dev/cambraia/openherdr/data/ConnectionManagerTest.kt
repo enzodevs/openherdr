@@ -41,6 +41,7 @@ private class FakeHerdr {
     val methods = CopyOnWriteArrayList<String>()
     private val subscribers = CopyOnWriteArrayList<QueueInputStream>()
     @Volatile var connected = true
+    var afterCreate: (() -> Unit)? = null
 
     fun push(pane: String, status: String) {
         statuses[pane] = status
@@ -92,6 +93,10 @@ private class FakeHerdr {
                 val cmd = plain[params!!["pane_id"]!!.jsonPrimitive.content]
                 val fg = if (cmd == null) """{"pid":10,"name":"zsh","cmdline":"zsh"}""" else """{"pid":11,"name":"just","cmdline":"$cmd"}"""
                 """{"type":"pane_process_info","process_info":{"shell_pid":10,"foreground_processes":[$fg]}}"""
+            }
+            "workspace.create" -> {
+                afterCreate?.invoke()
+                """{"type":"workspace_created","root_pane":{"pane_id":"w1:p1"}}"""
             }
             "tab.rename" -> {
                 tabLabel = params!!["label"]!!.jsonPrimitive.content
@@ -153,6 +158,29 @@ class ConnectionManagerTest {
         } }
         assertTrue(server.methods.none { it.startsWith("workspace.create") || it.startsWith("tab.create") ||
             it.startsWith("pane.split") || it.startsWith("pane.send") })
+    }
+
+    @Test fun reconnectAfterCreationPreventsSendingItsStartCommand() {
+        val original = FakeHerdr()
+        val replacement = FakeHerdr()
+        var server = original
+        // Each channel resolves the socket again, just like SSH streamlocal forwarding.
+        val link = object : HerdrLink by original.link() {
+            override fun open() = server.link().open()
+        }
+        val m = manager({ link })
+        m.connect(profile)
+        val first = waitFor("original generation", { m.snapshot.value }) { it.loaded }
+        original.afterCreate = {
+            server = replacement
+            m.connect(profile)
+            waitFor("replacement", { m.snapshot.value }) { it.tuiConnection > first.tuiConnection }
+        }
+        assertThrows(java.io.IOException::class.java) {
+            runBlocking { m.createWorkspace(first.backends.single(), null, null, "original command", first.tuiConnection) }
+        }
+        assertTrue("workspace.create" in original.methods)
+        assertTrue((original.methods + replacement.methods).none { it.startsWith("pane.send") })
     }
 
     @Test fun staleCreateDestinationCannotFallBackToConnectedTui() {
