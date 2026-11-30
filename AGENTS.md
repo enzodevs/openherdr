@@ -59,8 +59,8 @@ herdr-app, xvfb-run and dbus-run-session in a private app home and virtual displ
   `CoreTopology` joins live terminal addresses to machine-local `herdr-app` layout documents, keeps unmatched
   terminals under Unplaced, and derives attention from the program report, turn and shared `herdr.seen`.
   Only a fresh terminal-view read of the displayed core turn can advance seen. Core shell creation
-  labels the request so a lost reply can be reconciled before another create. Core space and tab creation
-  merges labeled terminals into the versioned desktop document. Pending creates survive phone process loss.
+  labels the request so a lost reply can be reconciled before another create. The desktop adopts labeled terminals into unnamed spaces and tabs when its window is open.
+  OpenHerdr only reads the desktop document. Pending creates survive phone process loss and are checked by request ID on the original backend.
   Core also supports confirmed terminal kills. Group rename, group close, directional splits and ANSI are TUI capabilities.
   TUI creates use `focus: false` so the PC keeps its focus; closes always go through a confirmation that lists what ends.
 - `transcript/` — chat view of agent sessions. herdr integrations report `agent_session` (Claude Code and Codex: an
