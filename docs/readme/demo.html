@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>OpenHerdr demo</title>
+<script src="gsap.min.js"></script>
+<style>
+@font-face { font-family: "Unbounded"; src: url("unbounded.ttf") }
+@font-face { font-family: "Geist"; src: url("geist.ttf") }
+* { box-sizing: border-box; margin: 0 }
+body { background: #16171A }
+#stage { position: relative; width: 1200px; height: 675px; overflow: hidden; background: #16171A;
+  font-family: "Geist", sans-serif; color: #EFF0F3 }
+
+/* the phone: real screen recording, status bar cropped */
+.phone { position: absolute; left: 150px; top: 28px; width: 318px; height: 619px; padding: 10px;
+  border-radius: 46px; background: #0B0C0E; border: 1px solid #2E2F32;
+  box-shadow: 0 30px 60px rgba(0,0,0,.45), 0 8px 18px rgba(0,0,0,.35) }
+.phone video { display: block; width: 298px; height: 599px; object-fit: cover; border-radius: 36px; background: #16171A }
+
+.copy { position: absolute; left: 560px; top: 0; bottom: 0; width: 560px; display: flex; flex-direction: column; justify-content: center }
+.brand { font-family: "Unbounded", sans-serif; font-size: 18px; letter-spacing: .5px; color: #919296; margin-bottom: 18px }
+h1 { font-family: "Unbounded", sans-serif; font-size: 34px; line-height: 1.18; font-weight: 600; letter-spacing: -.5px;
+  margin-bottom: 40px; text-wrap: balance }
+ol { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 10px }
+li { position: relative; display: flex; align-items: center; gap: 16px; height: 54px; padding: 0 20px;
+  border-radius: 18px; font-size: 22px; color: #919296 }
+li .hi { position: absolute; inset: 0; border-radius: 18px; background: #252629; opacity: 0 }
+li .dot { position: relative; width: 10px; height: 10px; border-radius: 50%; flex: none }
+li .t { position: relative }
+.note { position: absolute; left: 560px; bottom: 34px; font-size: 15px; color: #919296 }
+</style>
+<body>
+<div id="stage" data-composition-id="root" data-width="1200" data-height="675" data-duration="__DURATION__">
+  <div class="phone"><video class="clip" src="phone.mp4" muted playsinline data-start="0" data-duration="__DURATION__"></video></div>
+  <div class="copy">
+    <div class="brand">OpenHerdr</div>
+    <h1>__TITLE__</h1>
+    <ol id="steps"></ol>
+  </div>
+  <div class="note">__NOTE__</div>
+</div>
+<script>
+const STEPS = __STEPS__;          // [{at, text, color}]
+const DURATION = __DURATION__;
+const list = document.getElementById("steps");
+const rows = STEPS.map(s => {
+  const li = document.createElement("li");
+  li.innerHTML = `<span class="hi"></span><span class="dot" style="background:${s.color}"></span><span class="t"></span>`;
+  li.querySelector(".t").textContent = s.text;
+  list.appendChild(li);
+  return li;
+});
+const tl = gsap.timeline({ paused: true });
+rows.forEach((li, i) => {
+  const start = STEPS[i].at, end = i + 1 < STEPS.length ? STEPS[i + 1].at : DURATION + 1;
+  const d = start === 0 ? 0 : .25;  // the first frame already shows step one
+  tl.to(li, { color: "#EFF0F3", duration: d, ease: "power2.out" }, start)
+    .to(li.querySelector(".hi"), { opacity: 1, duration: d, ease: "power2.out" }, start);
+  if (end <= DURATION) {
+    tl.to(li, { color: "#919296", duration: .25, ease: "power2.out" }, end)
+      .to(li.querySelector(".hi"), { opacity: 0, duration: .25, ease: "power2.out" }, end);
+  }
+});
+tl.set({}, {}, DURATION);
+window.__timelines = window.__timelines || {};
+window.__timelines["root"] = tl;
+</script>
+</body>
+</html>
