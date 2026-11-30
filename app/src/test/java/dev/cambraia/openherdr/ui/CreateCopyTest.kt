@@ -61,6 +61,15 @@ class CreateRecoveryTest {
         assertEquals(null, fields.singleReplacement(listOf(core2), Unconfirmed(core1, "req")))
     }
 
+    @Test fun identicalShellCommandsInDifferentOfflineTabsHaveDistinctDestinations() {
+        val request = dev.cambraia.openherdr.data.PendingCreate("request-a", core1, dev.cambraia.openherdr.data.CreateObject.Shell,
+            dev.cambraia.openherdr.data.ShellTarget("worker", "space", "tab-a"), "/repo", "codex")
+        val other = request.copy(requestId = "request-b", target = request.target.copy(tab = "tab-b"))
+        val offline = dev.cambraia.openherdr.data.Snapshot()
+        assertEquals("worker · space / tab-a · request-a", pendingDestination(request, offline))
+        assertEquals("worker · space / tab-b · worker/t4", pendingDestination(other.copy(inspectedAddress = "worker/t4"), offline))
+    }
+
     @Test fun pendingRowSaysWhatCanBeDoneNow() {
         val request = dev.cambraia.openherdr.data.PendingCreate("req", core1, dev.cambraia.openherdr.data.CreateObject.Workspace,
             dev.cambraia.openherdr.data.ShellTarget(null, "sp", "tb"), "/home/u/app", "codex")

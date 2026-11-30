@@ -58,6 +58,7 @@ import dev.cambraia.openherdr.protocol.AgentStatus
 interface TreeActions {
     suspend fun pendingCreates(profile: String): List<PendingCreate>
     suspend fun resolvePendingCreate(backend: BackendId, requestId: String): String
+    suspend fun retryPendingCreate(backend: BackendId, requestId: String): String
     suspend fun abandonPendingCreate(requestId: String)
     /** Returns the new workspace's first pane. */
     suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?, tuiGeneration: Long?): String
@@ -175,7 +176,7 @@ fun AgentsTab(
         }
         if (profile != null) items(pending, key = { "pending-${it.requestId}" }) { request ->
             PendingCreateRow(
-                request, snapshot.home, connected,
+                request, snapshot, connected,
                 onCheck = {
                     try {
                         resolve(request.backend, request.requestId)
@@ -184,6 +185,10 @@ fun AgentsTab(
                         if (e !is kotlinx.coroutines.CancellationException && !stillPending(request.requestId)) notice = e.message
                         throw e
                     }
+                },
+                onRetry = {
+                    try { onOpenPane(actions.retryPendingCreate(request.backend, request.requestId)) }
+                    finally { pendingVersion++ }
                 },
                 onForget = {
                     try { actions.abandonPendingCreate(request.requestId) } finally { pendingVersion++ }

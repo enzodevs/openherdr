@@ -237,6 +237,7 @@ private fun ScreenContent(
 private class TreeActionsImpl(private val connections: ConnectionManager) : TreeActions {
     override suspend fun pendingCreates(profile: String) = connections.pendingCreates(profile)
     override suspend fun resolvePendingCreate(backend: BackendId, requestId: String) = connections.resolvePendingCreate(backend, requestId)
+    override suspend fun retryPendingCreate(backend: BackendId, requestId: String) = connections.retryPendingCreate(backend, requestId)
     override suspend fun abandonPendingCreate(requestId: String) = connections.abandonPendingCreate(requestId)
     override suspend fun createWorkspace(backend: BackendId, label: String?, cwd: String?, command: String?, tuiGeneration: Long?) = connections.createWorkspace(backend, label, cwd, command, tuiGeneration)
     override suspend fun createShell(backend: BackendId, tabId: String, command: String?) = connections.createShell(backend, tabId, command)
