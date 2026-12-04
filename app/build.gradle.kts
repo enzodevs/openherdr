@@ -80,6 +80,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.jsch)
+    implementation(libs.bcprov)
     implementation(libs.profileinstaller)
     implementation(libs.backdrop)
     implementation(libs.kyant.shapes)
